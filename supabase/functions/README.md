@@ -8,6 +8,24 @@
 > ⚠️ Déployer **via la CLI** (`supabase functions deploy <nom>`), qui embarque `_shared`
 > automatiquement. Un copier-coller du seul `index.ts` dans le Dashboard ne suffit plus.
 
+## `copilot` — l'IA unique de l'app mobile
+
+Remplace, côté PWA, les trois agents ci-dessous (qui restent déployés pour l'app PC). Modes :
+- `summary` : chiffres du mois pour l'accueil et l'onglet Budget (sans IA, sans quota) ;
+- `chat` : discussion avec le copilote (Gemini) ;
+- `suggest` : budgets proposés d'après les habitudes (sans IA).
+
+**Clé Gemini = celle du projet** (plus de clé par utilisateur). Le coût est borné par un
+quota de messages par utilisateur et par jour (table `ai_usage`, fonction `consume_ai_quota`,
+migration `20261205000011`).
+
+```bash
+supabase db push                                   # applique la migration 20261205000011
+supabase secrets set GEMINI_API_KEY=<clé>          # une fois
+supabase secrets set AI_DAILY_LIMIT=20             # facultatif (20 par défaut)
+supabase functions deploy copilot
+```
+
 ## `financial-advisor`
 
 Analyse les 12 derniers mois de l'utilisateur, calcule saisonnalité + budget annuel

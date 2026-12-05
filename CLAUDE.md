@@ -2,111 +2,113 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## Build & Run Commands
+## Repository Layout
+
+This repo contains three deliverables that share **one Supabase backend** (Postgres + Auth + Edge Functions):
+
+| Folder | What | Stack |
+|---|---|---|
+| `src/` | Desktop app (main product) | Kotlin 1.9.23, Compose for Desktop 1.6.1, Koin, supabase-kt 2.5.4 |
+| `pwa/` | **Main app** (mobile-first, deliberately simplified: 4 tabs + ＋ button) | Plain HTML/JS ES modules, no build step, `supabase-js` loaded from a CDN |
+| `supabase/` | SQL migrations + Edge Functions (Deno/TS) for AI | Supabase CLI |
+
+## Commands
 
 ```bash
-# Run the application
-./gradlew run
-
-# Build native distributions (.exe, .msi) — Windows only, targets Exe + Msi
-./gradlew packageExe
-./gradlew packageMsi
-
-# Clean build
+# Desktop
+./gradlew run                    # Run the app
+./gradlew packageMsi             # Windows installer (also packageExe)
 ./gradlew clean build
+
+# PWA (local test; service worker needs http, not file://)
+cd pwa && python -m http.server 5173
+
+# Supabase
+supabase db push                          # apply supabase/migrations/*.sql
+supabase functions deploy <name>          # analyst | budget-planner | financial-advisor
 ```
 
-There are no tests in this project (no `src/test` directory and no test dependencies). `./gradlew test` will pass trivially.
+There are no tests and no linter. `./gradlew test` passes trivially.
 
-App version is `2.0.0` (see `build.gradle.kts`). The MSI installer uses a fixed `upgradeUuid`, so bumping `packageVersion` upgrades existing installs in place.
+**Low-RAM machine (~7.5 GB):** `gradle.properties` deliberately runs a single JVM (`org.gradle.daemon=false`, `kotlin.compiler.execution.strategy=in-process`, `-Xmx3072m`). Do not re-enable the daemon or parallel builds, because they cause OOM crashes.
 
-## Tech Stack
+**Required local config (gitignored):**
+- `src/main/resources/supabase.properties` with `SUPABASE_URL` and `SUPABASE_ANON_KEY` (template: `supabase.properties.example`). The env vars of the same name take priority. The app fails at startup without them.
+- `pwa/config.js` (template: `config.example.js`). On Netlify, `netlify.toml` generates it from env vars.
 
-- **Language**: Kotlin 1.9.23 (JVM toolchain Java 21)
-- **UI**: Compose for Desktop 1.6.1 with Material 3 and custom neumorphic styling
-- **Database**: SQLite via Jetbrains Exposed ORM 0.46.0 (stored at `~/.budgetmanager/budget_manager.db`)
-- **Async**: Kotlin Coroutines 1.8.0 with Flow
-- **DI**: Koin 3.5.3
-- **Build**: Gradle 8.9 with Kotlin DSL
+Only the **anon key** may appear in clients, protected by RLS. Never put the service_role key in the client.
 
-## Architecture
+## Versioning & Releases
 
-Three-layer architecture under `src/main/kotlin/com/budgetmanager/`:
+The version appears **twice** in `build.gradle.kts` (`version` and `packageVersion`); keep both in sync. It is also passed to the JVM as `-Dbudgetmanager.version`. `UpdateService` checks GitHub Releases (`Lionel107/BudgetManager`, `releases/latest`, tag `vX.Y.Z`), downloads the `.msi` asset and installs it with `msiexec /passive`. A release is published by creating a GitHub release with that tag and attaching the MSI. The fixed `upgradeUuid` makes the MSI upgrade existing installs in place.
 
-- **`data/`** — `database/` (Exposed tables + `DatabaseManager` + `Migrations`), `repository/` (Flow-based CRUD), `preferences/` (Java Preferences API)
-- **`domain/model/`** — Data classes (`DomainModels.kt`) and enums (`Enums.kt`) shared across layers
-- **`presentation/`** — Compose screens, navigation, theme, and reusable components
-- **`di/`** — Koin module wiring (`AppModule.kt`)
-- **`util/`** — Date/currency formatting (French locale), CSV/HTML export, CSV import, backup, advice/badge engines, Gemini AI integration, logging
+`jvmArgs` forces `-Dskiko.renderApi=OPENGL`, because Direct3D crashes on this hardware. Keep it.
 
-## Key Patterns
+## Desktop Architecture
 
-**Repository + Flow**: Each repository exposes `Flow<List<T>>` driven by a private `_refreshTrigger` MutableStateFlow. Database writes call `refresh()`/`refreshData()` to push updates to collectors. All DB operations run on `Dispatchers.IO` and call Exposed's `transaction { }` directly (no DAO layer).
+`src/main/kotlin/com/budgetmanager/`: `data/` (`remote/`, `repository/`, `database/`, `preferences/`), `domain/model/`, `presentation/`, `di/AppModule.kt`, `util/`.
 
-**Screen-level state, no ViewModel**: Screens collect repository Flows directly via Koin's `get()`. Some screens use dedicated state classes (e.g. `HomeScreenState`) that hold their own `CoroutineScope` — see the leak caveat below.
+**Data lives in Supabase, not in local SQLite.** All repositories in `data/repository/` use Postgrest through `SupabaseClientProvider` and map from DTOs in `data/remote/dto/`. Primary keys are `bigint` identity, mapped to `Long` in Kotlin. (`supabase/README.md` still mentions uuid; that is out of date.) Every table carries `user_id default auth.uid()` and an "owner only" RLS policy, so clients never set `user_id`.
 
-**Navigation**: `Screen` enum in `NavigationState.kt` defines all screens (HOME, ACCOUNTS, TRANSACTIONS, ADD_TRANSACTION, BUDGETS, ANALYTICS, RECURRING, ADD_RECURRING, TRANSFER, CATEGORIES, TEMPLATES, CHALLENGES, BADGES, EXCHANGE_RATES, EXPORT, IMPORT, SETTINGS). `AppLayout.kt` routes on `NavigationState.currentScreen`; `Sidebar.kt` is the nav UI. `NavigationState` also carries edit/context params (`editTransactionId`, `editRecurringId`, `fromTemplateId`, `openAddAccountDialog`).
+- **Balance-affecting mutations go through atomic Postgres RPC functions**: `create_transaction`/`update_transaction`/`delete_transaction`, `transfer_between_accounts`, `increment_account_balance`, `regularize_account`, `process_recurring_transactions`, `set_transaction_tags`, etc., defined in `supabase/migrations/*_functions.sql`. Do not do read-modify-write balance updates from the client. Add or extend an RPC instead.
+- **Flow pattern**: each repository exposes `Flow<List<T>>` driven by a private `_refreshTrigger` MutableStateFlow, and writes call `refresh()` to re-emit. The app is online-first, with no offline cache.
+- **Local SQLite (Exposed, `data/database/` + `Migrations.kt`) is legacy.** It is only used by `LocalImportRepository` / `ImportService` for the one-time import of the old `~/.budgetmanager/budget_manager.db` into Supabase. **Schema changes go in a new `supabase/migrations/<timestamp>_<name>.sql`**, not in `Migrations.kt`.
+- `AppPreferences` (Java Preferences API) holds local UI settings and the user's Gemini key.
 
-## Database Migrations (`data/database/Migrations.kt`)
+**Startup** (`Main.kt`): crash handler that writes `~/Desktop/budgetmanager_error.log`, then Koin, then theme/density/font prefs, then the window. Inside the window, `AuthGate` (session persisted by `FileSessionManager`) wraps `PostLoginInit`, which does all data-dependent work after login: default categories, recurring processing on startup and every 30 min, and AdviceEngine notifications every hour. Anything that needs data must run after authentication.
 
-The project **has a versioned migration system** — do not rely on `SchemaUtils.create()` alone for schema changes. `DatabaseManager.init()` calls `Migrations.runAll()`, which records applied versions in a `schema_version` table and runs only the missing ones (idempotent, safe on every startup).
+**UI**: screens collect repository Flows directly through Koin `get()` (no ViewModel). Navigation is the `Screen` enum in `presentation/navigation/NavigationState.kt` → route in `AppLayout.kt` → entry in `Sidebar.kt`. `NavigationState` also carries edit params (`editTransactionId`, `editRecurringId`, `fromTemplateId`, `openAddAccountDialog`).
 
-**To evolve the schema:**
-1. Bump `Migrations.CURRENT_VERSION`.
-2. Add a `when` branch in `applyMigration()` and a `migrationVN_*()` function.
-3. New tables: `SchemaUtils.create(NewTable)`. New columns: raw `ALTER TABLE ... ADD COLUMN`, guarded by the `columnExists()` helper (SQLite has no `ADD COLUMN IF NOT EXISTS`).
+**New entity**: SQL migration (table + RLS policy + any RPC) → DTO in `data/remote/dto/` → repository → `single { }` in `AppModule.kt`.
 
-History (V1–V8): initial schema, category soft-delete, normalized tags (migrating a legacy CSV `tags` column), transaction splits, investment fields, recurring-transfer destination, challenges, exchange rates.
+## Mobile PWA (main product since Dec. 2026)
 
-## Startup Flow (Main.kt)
+Product rule: **simplicity first**. Everything fits in Accueil / Historique / ＋ / Budget / Copilote; secondary fields stay folded under « Plus d'options ». Templates, challenges, badges, tags, splits, exchange rates and export/import are intentionally Desktop-only. Do not add new screens or mandatory fields to the PWA without the user asking.
 
-1. Global uncaught-exception handler → writes stacktrace to `~/Desktop/budgetmanager_error.log` + `AppLogger`
-2. Koin DI init → `DatabaseManager.init()` runs migrations
-3. Default categories inserted if first run
-4. Daily backup (`BackupService.runDailyBackup()`, at most once/day → `~/.budgetmanager/backups/`)
-5. Pending recurring transactions processed, then a background scope re-processes every 30 min (handles the app left open across midnight)
-6. A second background scope populates notifications from `AdviceEngine` on startup and hourly
-7. Theme/density/font-scale preferences loaded (incl. optional auto-evening dark mode)
-8. Compose window launched (1280×800)
+- `pwa/app.js` (entry, auth, tabs) → `js/api.js` (all Supabase I/O + shared `state`) → `js/views/*.js` (one file per screen). Writes dispatch a `data-changed` event, and `app.js` reloads everything.
+- Home and Budget numbers come from the `copilot` Edge Function (`mode: "summary"`), i.e. the same `loadFullContext` the AI reads. Do not recompute them client-side. The last summary is cached in `localStorage`.
+- When adding a file, add it to `SHELL` in `sw.js` and bump `CACHE`.
+
+## AI Features
+
+- **Mobile: one single assistant**, the `copilot` Edge Function (`summary` / `chat` / `suggest`). It uses the project's Gemini key (`GEMINI_API_KEY` secret) with a per-user daily quota (`consume_ai_quota()`, `AI_DAILY_LIMIT`, migration `20261205000011`).
+- Desktop still uses `analyst`, `budget-planner` and `financial-advisor` with the user's own key. All four functions use `_shared/coach.ts`, so a change there affects both apps. That module holds the shared `PERSONA`, `loadFullContext` (profile, accounts, budgets, objectives, fixed charges, monthly margin, recent spending) and the multi-turn Gemini call. Deploy **with the CLI** so `_shared` gets bundled; pasting `index.ts` into the dashboard is no longer enough.
+- For the Desktop functions, the Gemini key is **per user**: the client sends it in the request body, and it is never stored server-side.
+- Deterministic, zero-AI-cost engines in `util/` (`AlertEngine`, `AdviceEngine`, `BadgeEngine`) and objective-progress tracking. Rule of thumb: **numbers are computed by code; the LLM only writes the text** around pre-digested figures, which helps small models.
+- `GeminiAdviceService` (client-side, with a model cascade) is the older path.
+
+## Ops
+
+`.github/workflows/keepalive.yml` pings Supabase every day with a real write (`keepalive_ping()` RPC, migration `20260923000009`) and re-enables itself so the free-tier project doesn't pause. Netlify auto-deploys `pwa/` from GitHub.
 
 ## Theming
 
-There are **four full themes**: `LightNeumorphicColors`, `DarkNeumorphicColors`, `BlueNeumorphicColors`, `RoseNeumorphicColors` (Kawaii) in `theme/Color.kt`, each a `NeumorphicColors` data class. The active theme is provided via the `LocalNeumorphicColors` CompositionLocal; read colors through `AppColors.current` (or the legacy `Neumorphic*` accessor vals, which resolve to the current theme). `ThemeModeState` selects the theme; `Main.kt` can auto-switch to dark in the evening.
-
-When adding a theme-aware color, add it to the `NeumorphicColors` data class **and** to all four theme instances — a value defined in only one theme breaks the others.
+Four themes (`Light`/`Dark`/`Blue`/`RoseNeumorphicColors` in `theme/Color.kt`, all `NeumorphicColors` instances), provided through `LocalNeumorphicColors` and read with `AppColors.current`. A new theme-aware color must be added to the data class **and** to all four instances. The current light style is "Emeraude Tech" (pure white background, emerald accents), and the PWA mirrors it.
 
 ## Localization
 
-Hardcoded in French (`Locale.FRANCE`), EUR default. All UI strings, date formats, and currency are French/EUR.
-
-## Adding Features
-
-**New screen**: Add entry to `Screen` enum → create screen composable → add route in `AppLayout.kt` → add sidebar item in `Sidebar.kt`.
-
-**New database entity**: Define table in `Tables.kt` → add a **migration** (see above; do NOT just edit `DatabaseManager`) → create repository → register as singleton in `AppModule.kt`.
+Hardcoded French (`Locale.FRANCE`), EUR. All UI strings, dates and amounts are French/EUR.
 
 ## Export / Import
 
-- Export (`PdfExportService`, `ExportScreen`): only **CSV and HTML** are implemented (`enum ExportFileFormat { CSV, HTML }`). The separate `domain.model.ExportFormat` enum still declares `CSV, PDF, DOCX`, but PDF/DOCX are **not implemented** — they would need extra libs (OpenPDF/PDFBox, Apache POI).
-- Import (`ImportService`, `ImportScreen`): CSV only.
+Export: only **CSV and HTML** (`ExportFileFormat`). `domain.model.ExportFormat` still lists PDF/DOCX, but they are not implemented. Import: CSV, plus the one-time legacy SQLite → Supabase import.
 
 ## Conseils concrets pour ce projet
 
-### Fuite mémoire sur les CoroutineScope des écrans (toujours d'actualité)
-`HomeScreenState` crée un `CoroutineScope(Dispatchers.Main + SupervisorJob())` manuellement et dépend d'un `DisposableEffect { onDispose { state.dispose() } }` pour l'annuler. Un nouvel écran qui suit ce pattern sans câbler `dispose()` fera fuir le scope. Envisager un `ScreenState` de base à auto-cancel ou des ViewModels Compose avec `viewModelScope`.
+### Fuite mémoire sur les CoroutineScope des écrans
+`HomeScreenState` crée un `CoroutineScope(Dispatchers.Main + SupervisorJob())` et dépend d'un `DisposableEffect { onDispose { state.dispose() } }`. Un nouvel écran qui suit ce pattern sans câbler `dispose()` fera fuir le scope.
 
 ### État UI non partagé entre écrans
-Chaque écran recrée son state à chaque navigation (`remember { HomeScreenState() }`), donc revenir sur un écran relance toutes ses requêtes DB. Remonter les states dans `NavigationState` ou un singleton Koin éviterait les rechargements.
+Chaque écran recrée son state à chaque navigation, donc revenir sur un écran relance ses requêtes réseau Supabase.
 
 ### Fichiers de crash JVM à la racine
-La racine du projet contient de nombreux `hs_err_pid*.log` / `replay_pid*.log` (dumps de crash JVM) et un fichier `nul` parasite. Ce sont des artefacts, pas du code — ne pas s'y fier ni les commiter.
+`hs_err_pid*.log` / `replay_pid*.log` à la racine sont des dumps de crash JVM (gitignorés). Ce ne sont pas du code : ne pas s'y fier.
 
 ### Conseil de style UI
-Les composants custom (`NeumorphicCard`, `NeumorphicButton`, etc.) sont dans `components/CommonComponents.kt`. Toujours les préférer aux composants Material 3 bruts pour la cohérence visuelle. Couleurs sémantiques : vert `IncomeColor` (revenus), rouge `ExpenseColor` (dépenses), bleu `TransferColor` (transferts) — toutes issues du thème courant.
+Préférer les composants custom de `components/CommonComponents.kt` (`NeumorphicCard`, `NeumorphicButton`…) aux composants Material 3 bruts. Couleurs sémantiques issues du thème : `IncomeColor` (vert), `ExpenseColor` (rouge), `TransferColor` (bleu).
 
 ### Déjà corrigé (ne pas ré-signaler)
-- **Migrations de schéma** : système versionné en place (`Migrations.kt`).
-- **Dark mode** : quatre thèmes complets existent.
-- **Transferts / soldes** : `updateBalance()` utilise `UPDATE ... SET balance = balance + ?` (atomique) ; `transferBetweenAccounts()` fait tout dans une seule `transaction {}`.
-- **Suppression de compte** : soft-delete (`isActive = false`), plus de transactions orphelines.
-- **Table `Templates`** : désormais utilisée (`TemplateRepository`, `TemplateScreen`, création de transaction depuis un modèle).
+- Quatre thèmes complets (dont le dark mode).
+- Soldes et transferts atomiques (fonctions RPC Postgres).
+- Suppression de compte en soft-delete (`is_active = false`).
+- Table `Templates` utilisée (`TemplateRepository`, `TemplateScreen`).

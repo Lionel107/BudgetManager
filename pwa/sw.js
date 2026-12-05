@@ -1,8 +1,10 @@
 // Service worker minimal : met en cache la coquille de l'app pour un chargement
 // hors-ligne. Les données restent en réseau (online-first) — non mises en cache.
-const CACHE = "budgetmanager-pwa-v7";
+const CACHE = "budgetmanager-pwa-v8"; // v8 = refonte mobile simplifiée
 const SHELL = [
-  "./", "./index.html", "./app.js", "./config.js", "./manifest.webmanifest",
+  "./", "./index.html", "./styles.css", "./app.js", "./config.js", "./manifest.webmanifest",
+  "./js/api.js", "./js/ui.js",
+  "./js/views/home.js", "./js/views/history.js", "./js/views/add.js", "./js/views/budget.js", "./js/views/copilot.js",
   "./icon.svg", "./icon-192.png", "./icon-512.png", "./icon-512-maskable.png"
 ];
 

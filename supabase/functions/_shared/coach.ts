@@ -105,8 +105,8 @@ export async function loadFullContext(supabase: any): Promise<any> {
     safe(supabase.from("user_profiles").select("monthly_income, priorities, projects, never_cut, comfort, notes").maybeSingle()),
     safe(supabase.from("accounts").select("name, account_type, balance").eq("is_active", true).order("display_order")),
     safe(supabase.from("categories").select("name, category_type, is_essential").eq("is_active", true)),
-    safe(supabase.from("budgets").select("period_type, budget_limit, category:categories(name, is_essential)")),
-    safe(supabase.from("objectives").select("title, type, target_amount, target_date, created_at, category:categories(name)").eq("is_active", true)),
+    safe(supabase.from("budgets").select("id, category_id, period_type, budget_limit, category:categories(name, is_essential)")),
+    safe(supabase.from("objectives").select("id, title, type, target_amount, saved_amount, target_date, created_at, category:categories(name)").eq("is_active", true)),
     safe(supabase.from("recurring_transactions").select("title, amount, transaction_type, frequency_type, repeat_interval, next_due_date, end_date, category:categories(name)").eq("is_active", true)),
     safe(supabase.from("transactions").select("title, amount, transaction_type, date, category:categories(name)").gte("date", windowStart.toISOString()).order("date", { ascending: false })),
     safe(supabase.from("account_regularizations").select("regularized_at, previous_balance, real_balance, difference, note, account:accounts(name)").gte("regularized_at", since180.toISOString()).order("regularized_at", { ascending: false })),
@@ -221,6 +221,8 @@ export async function loadFullContext(supabase: any): Promise<any> {
     else if (!essential && !mostlyFixed && spent >= limit * 0.9) status = "PROCHE_LIMITE";
     else if (!essential && !mostlyFixed && progress != null && progress >= 0.2 && spent > limit * progress * 1.25) status = "RYTHME_RAPIDE";
     return {
+      id: b.id,
+      categoryId: b.category_id,
       category: name,
       period: b.period_type,
       essential,
@@ -285,12 +287,15 @@ export async function loadFullContext(supabase: any): Promise<any> {
     }
     const cat = o.category?.name ?? null;
     if (o.type === "SAVINGS") {
-      const needed = round2(target / monthsLeft);
-      return { title: o.title, type: o.type, targetAmount: round2(target), targetDate: o.target_date ?? null,
-        monthlyNeeded: needed, currentPace: savingsPace, onTrack: savingsPace >= needed };
+      // Ce qui est déjà mis de côté (saisi sur mobile) réduit l'effort restant.
+      const saved = Math.max(0, Number(o.saved_amount) || 0);
+      const needed = round2(Math.max(0, target - saved) / monthsLeft);
+      return { id: o.id, title: o.title, type: o.type, targetAmount: round2(target), savedAmount: round2(saved),
+        targetDate: o.target_date ?? null,
+        monthlyNeeded: needed, currentPace: savingsPace, onTrack: saved >= target || savingsPace >= needed };
     }
     const spent = cat ? (curPerCat[cat] ?? 0) : curExpenses;
-    return { title: o.title, type: o.type, targetAmount: round2(target), category: cat,
+    return { id: o.id, title: o.title, type: o.type, targetAmount: round2(target), category: cat,
       spentThisMonth: round2(spent), onTrack: spent <= target };
   });
 
@@ -357,7 +362,7 @@ const eur = (n: number) => `${Math.round(n).toLocaleString("fr-FR")} €`;
 const PERIODE: Record<string, string> = { MONTHLY: "mois", YEARLY: "an", WEEKLY: "semaine", CUSTOM: "période" };
 
 /** Les problèmes réels, calculés de façon déterministe (le modèle n'a pas à les chercher). */
-function alertsOf(c: any): string[] {
+export function alertsOf(c: any): string[] {
   const out: string[] = [];
   for (const b of c.budgets) {
     const p = PERIODE[b.period] ?? "mois";
@@ -437,7 +442,7 @@ export function buildBriefing(c: any, withRecent = false): string {
   if (c.objectives.length) {
     L.push("", "## Objectifs");
     for (const o of c.objectives) {
-      if (o.type === "SAVINGS") L.push(`- ${o.title} : épargner ${eur(o.targetAmount)}${o.targetDate ? ` d'ici le ${o.targetDate}` : ""} → ${eur(o.monthlyNeeded)}/mois nécessaires`);
+      if (o.type === "SAVINGS") L.push(`- ${o.title} : épargner ${eur(o.targetAmount)}${o.targetDate ? ` d'ici le ${o.targetDate}` : ""}${o.savedAmount > 0 ? ` (déjà ${eur(o.savedAmount)} de côté)` : ""} → ${eur(o.monthlyNeeded)}/mois nécessaires`);
       else L.push(`- ${o.title} : ne pas dépasser ${eur(o.targetAmount)}/mois${o.category ? ` en ${o.category}` : ""} (${eur(o.spentThisMonth)} ce mois)`);
     }
   }
