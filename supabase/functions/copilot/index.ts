@@ -12,14 +12,13 @@
 //   • "suggest" : budgets mensuels proposés à partir des habitudes réelles
 //                 (déterministe, sans IA).
 //
-// Clé Gemini = CELLE DU PROJET (secret GEMINI_API_KEY), plus jamais demandée à
-// l'utilisateur. Le coût est borné par un quota quotidien par utilisateur
-// (secret optionnel AI_DAILY_LIMIT, 20 par défaut), compté en base par
-// consume_ai_quota() (migration 20261205000011).
+// Clé Gemini = CELLE DE L'UTILISATEUR (corps { geminiKey }), enregistrée sur son
+// téléphone, utilisée puis jetée, jamais stockée. Sans clé → 422 { needKey: true }.
+// Secours facultatif : secret GEMINI_API_KEY (clé du projet), alors limité par un
+// quota quotidien par utilisateur (AI_DAILY_LIMIT, 20 par défaut ; consume_ai_quota(),
+// migration 20261205000011).
 //
-// Déploiement :
-//   supabase secrets set GEMINI_API_KEY=<clé>          (une fois)
-//   supabase functions deploy copilot
+// Déploiement : supabase functions deploy copilot
 // ============================================================================
 
 // deno-lint-ignore-file no-explicit-any
@@ -86,21 +85,29 @@ Deno.serve(async (req: Request) => {
     }
 
     // ---- chat ----
-    const key = Deno.env.get("GEMINI_API_KEY");
-    if (!key) return json({ error: "Le copilote n'est pas encore configuré sur le serveur." }, 503);
+    // Clé de l'UTILISATEUR (enregistrée sur son téléphone, envoyée à chaque appel,
+    // jamais stockée ici). La clé du projet n'est qu'un secours facultatif.
+    const userKey = String(body?.geminiKey ?? "").trim();
+    const serverKey = Deno.env.get("GEMINI_API_KEY") ?? "";
+    const key = userKey || serverKey;
+    if (!key) return json({ error: "Ajoute ta clé Gemini pour discuter avec ton copilote.", needKey: true }, 422);
 
     const question = String(body?.question ?? "").trim().slice(0, 1000);
     if (!question) return json({ error: "Message vide." }, 400);
     const history: ChatTurn[] = Array.isArray(body?.history) ? body.history : [];
 
-    // Quota vérifié AVANT l'appel payant. -1 = épuisé pour aujourd'hui.
-    const { data: left, error: qErr } = await supabase.rpc("consume_ai_quota", { p_limit: DAILY_LIMIT });
-    if (qErr) throw new Error("quota : " + qErr.message);
-    if (left === -1) {
-      return json({
-        error: `Tu as utilisé tes ${DAILY_LIMIT} messages du jour 😅 Je serai de retour demain !`,
-        remaining: 0,
-      }, 429);
+    // Quota seulement avec la clé du projet (c'est elle qui coûte). -1 = épuisé.
+    let left: number | null = null;
+    if (!userKey) {
+      const { data, error: qErr } = await supabase.rpc("consume_ai_quota", { p_limit: DAILY_LIMIT });
+      if (qErr) throw new Error("quota : " + qErr.message);
+      if (data === -1) {
+        return json({
+          error: `Tu as utilisé tes ${DAILY_LIMIT} messages du jour 😅 Je serai de retour demain !`,
+          remaining: 0,
+        }, 429);
+      }
+      left = data;
     }
 
     const full = await loadFullContext(supabase);
@@ -112,7 +119,16 @@ Deno.serve(async (req: Request) => {
     if (last && last.role === "user" && String(last.text).trim() === question) past.pop();
     const turns: ChatTurn[] = [...past, { role: "user", text: `${question}\n\n${REMINDER}` }];
 
-    const reply = await askGemini(key, system, turns, { temperature: 0.8 });
+    let reply: string;
+    try {
+      reply = await askGemini(key, system, turns, { temperature: 0.8 });
+    } catch (e) {
+      // 401/403 = clé refusée par Google : l'utilisateur doit la vérifier.
+      if (/HTTP 40[13]/.test(String(e))) {
+        return json({ error: "Ta clé Gemini est refusée par Google. Vérifie-la avec le bouton 🔑.", needKey: true }, 422);
+      }
+      throw e;
+    }
     return json({ reply, remaining: left });
   } catch (e) {
     console.error(e);

@@ -71,7 +71,7 @@ Product rule: **simplicity first**. Everything fits in Accueil / Historique / ï¼
 
 ## AI Features
 
-- **Mobile: one single assistant**, the `copilot` Edge Function (`summary` / `chat` / `suggest`). It uses the project's Gemini key (`GEMINI_API_KEY` secret) with a per-user daily quota (`consume_ai_quota()`, `AI_DAILY_LIMIT`, migration `20261205000011`).
+- **Mobile: one single assistant**, the `copilot` Edge Function (`summary` / `chat` / `suggest`). **Each user uses their own Gemini key** (user's decision): stored on the phone (`localStorage` `bm_gemini_key`), sent in the body, never stored server-side; missing or refused key â†’ 422 `{ needKey: true }`. A project key (`GEMINI_API_KEY` secret, unset) is only an optional fallback, then limited by a per-user daily quota (`consume_ai_quota()`, `AI_DAILY_LIMIT`).
 - Desktop still uses `analyst`, `budget-planner` and `financial-advisor` with the user's own key. All four functions use `_shared/coach.ts`, so a change there affects both apps. That module holds the shared `PERSONA`, `loadFullContext` (profile, accounts, budgets, objectives, fixed charges, monthly margin, recent spending) and the multi-turn Gemini call. Deploy **with the CLI** so `_shared` gets bundled; pasting `index.ts` into the dashboard is no longer enough.
 - For the Desktop functions, the Gemini key is **per user**: the client sends it in the request body, and it is never stored server-side.
 - Deterministic, zero-AI-cost engines in `util/` (`AlertEngine`, `AdviceEngine`, `BadgeEngine`) and objective-progress tracking. Rule of thumb: **numbers are computed by code; the LLM only writes the text** around pre-digested figures, which helps small models.

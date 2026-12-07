@@ -1,6 +1,6 @@
 // Service worker minimal : met en cache la coquille de l'app pour un chargement
 // hors-ligne. Les données restent en réseau (online-first) — non mises en cache.
-const CACHE = "budgetmanager-pwa-v8"; // v8 = refonte mobile simplifiée
+const CACHE = "budgetmanager-pwa-v9"; // v9 = clé Gemini par utilisateur
 const SHELL = [
   "./", "./index.html", "./styles.css", "./app.js", "./config.js", "./manifest.webmanifest",
   "./js/api.js", "./js/ui.js",

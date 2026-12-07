@@ -15,14 +15,15 @@ Remplace, côté PWA, les trois agents ci-dessous (qui restent déployés pour l
 - `chat` : discussion avec le copilote (Gemini) ;
 - `suggest` : budgets proposés d'après les habitudes (sans IA).
 
-**Clé Gemini = celle du projet** (plus de clé par utilisateur). Le coût est borné par un
-quota de messages par utilisateur et par jour (table `ai_usage`, fonction `consume_ai_quota`,
-migration `20261205000011`).
+**Clé Gemini = celle de l'utilisateur**, comme pour les autres agents : saisie une fois
+dans l'onglet Copilote (bouton 🔑), gardée sur son téléphone, envoyée à chaque message,
+jamais stockée côté serveur. Sans clé : réponse 422 `{ needKey: true }`.
+
+Secours facultatif (non utilisé aujourd'hui) : une clé du projet en secret `GEMINI_API_KEY`,
+alors limitée par un quota par utilisateur et par jour (table `ai_usage`, fonction
+`consume_ai_quota`, `AI_DAILY_LIMIT`, migration `20261205000011`).
 
 ```bash
-supabase db push                                   # applique la migration 20261205000011
-supabase secrets set GEMINI_API_KEY=<clé>          # une fois
-supabase secrets set AI_DAILY_LIMIT=20             # facultatif (20 par défaut)
 supabase functions deploy copilot
 ```
 

@@ -10,7 +10,7 @@ La PWA est l'app **principale** (la majorité des utilisateurs sont sur téléph
 - **Premier lancement** : 2 questions (solde du compte, revenu mensuel), pas de formulaire.
 - Tout ce qui est secondaire (libellé, date, compte, répétition) est replié sous « Plus d'options ».
 - **Les chiffres viennent du serveur** (Edge Function `copilot`, mode `summary`) : c'est le même calcul que celui que lit l'IA, donc l'écran et le copilote ne se contredisent jamais. Le dernier résumé est mis en cache (`localStorage`) pour un affichage instantané.
-- **Aucune clé IA à saisir** : clé Gemini côté serveur + quota quotidien par utilisateur.
+- **Clé IA par utilisateur** : chacun colle sa clé Gemini (gratuite) une fois dans l'onglet Copilote ; elle reste sur son téléphone (`localStorage`).
 
 ## Contenu
 

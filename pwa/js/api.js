@@ -88,9 +88,11 @@ async function invoke(body) {
   if (error) {
     let msg = error.message;
     let status = error.context?.status;
-    try { const j = await error.context.json(); msg = j.error || msg; } catch { /* non JSON */ }
+    let needKey = false;
+    try { const j = await error.context.json(); msg = j.error || msg; needKey = !!j.needKey; } catch { /* non JSON */ }
     const err = new Error(msg);
     err.status = status;
+    err.needKey = needKey;
     throw err;
   }
   if (data?.error) throw new Error(data.error);
@@ -231,6 +233,15 @@ export async function saveProfile(fields) {
 // ---------------------------------------------------------------------------
 // Copilote
 // ---------------------------------------------------------------------------
+// La clé Gemini de l'utilisateur reste sur CE téléphone (même nom que l'ancienne
+// PWA : ceux qui l'avaient déjà saisie n'ont rien à refaire). Envoyée à chaque
+// message, jamais stockée côté serveur.
+const KEY_STORE = "bm_gemini_key";
+export const geminiKey = {
+  get() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } },
+  set(k) { try { k ? localStorage.setItem(KEY_STORE, k) : localStorage.removeItem(KEY_STORE); } catch { /* indisponible */ } },
+};
+
 export async function askCopilot(history, question) {
-  return invoke({ mode: "chat", history, question });
+  return invoke({ mode: "chat", history, question, geminiKey: geminiKey.get() || undefined });
 }
