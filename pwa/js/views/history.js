@@ -25,7 +25,7 @@ export async function loadHistory() {
   const wantMonths = mode === "charts"; // rechargé à chaque fois : une saisie change les totaux
   try {
     const [list, m] = await Promise.all([
-      listTransactions({ ym, search: q, limit: mode === "charts" ? 2000 : 300 }),
+      listTransactions({ ym, search: q, limit: mode === "charts" ? 20000 : 300 }),
       wantMonths ? monthlyTotals(ym, 6) : Promise.resolve(months),
     ]);
     items = list;

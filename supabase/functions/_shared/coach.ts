@@ -50,6 +50,18 @@ export const REMINDER = `(Rappel : appuie-toi sur la fiche. Ne critique pas une 
 // Contexte complet
 // ---------------------------------------------------------------------------
 
+/** Toutes les lignes d'une requête (par pages de 1 000), forme { data, error } comme supabase-js. */
+export async function fetchAll(make: () => any, max = 20_000): Promise<{ data: any[] | null; error: any }> {
+  const out: any[] = [];
+  for (let from = 0; from < max; from += 1000) {
+    const { data, error } = await make().range(from, from + 999);
+    if (error) return { data: null, error };
+    out.push(...(data ?? []));
+    if ((data ?? []).length < 1000) break;
+  }
+  return { data: out, error: null };
+}
+
 function round2(n: number): number { return Math.round(n * 100) / 100; }
 function median(v: number[]): number {
   if (!v.length) return 0;
@@ -95,6 +107,9 @@ export async function loadFullContext(supabase: any): Promise<any> {
   const now = new Date();
   const y = now.getUTCFullYear(), m = now.getUTCMonth();
 
+  // PostgREST rend 1 000 lignes au plus par requête : au-delà, on lit par pages.
+  const allTx = () => fetchAll(() => supabase.from("transactions").select("id, title, amount, transaction_type, date, notes, category:categories(name)")
+    .gte("date", windowStart.toISOString()).order("date", { ascending: false }).order("id", { ascending: false }));
   const safe = async (q: any) => {
     try { const r = await q; return (r?.error ? null : r?.data ?? null) as any; } catch { return null; }
   };
@@ -123,9 +138,9 @@ export async function loadFullContext(supabase: any): Promise<any> {
     safe(supabase.from("budgets").select("id, category_id, period_type, budget_limit, category:categories(name, is_essential)")),
     safe(supabase.from("objectives").select("id, title, type, target_amount, saved_amount, target_date, created_at, category:categories(name)").eq("is_active", true)),
     safe(supabase.from("recurring_transactions").select("title, amount, transaction_type, frequency_type, repeat_interval, next_due_date, end_date, category:categories(name)").eq("is_active", true)),
-    safe(supabase.from("transactions").select("id, title, amount, transaction_type, date, notes, category:categories(name)").gte("date", windowStart.toISOString()).order("date", { ascending: false })),
+    safe(allTx()),
     safe(supabase.from("account_regularizations").select("regularized_at, previous_balance, real_balance, difference, note, account:accounts(name)").gte("regularized_at", since180.toISOString()).order("regularized_at", { ascending: false })),
-    safe(supabase.from("long_budgets").select("id, title, total_amount, already_paid, start_date, due_date, recurring_transaction_id, category:categories(name), recurring:recurring_transactions(amount, frequency_type, repeat_interval, next_due_date, end_date, is_active)").eq("is_active", true).order("created_at")),
+    safe(supabase.from("long_budgets").select("id, title, total_amount, already_paid, start_date, due_date, recurring_transaction_id, final_recurring_id, category:categories(name), recurring:recurring_transactions!long_budgets_recurring_transaction_id_fkey(amount, frequency_type, repeat_interval, next_due_date, end_date, is_active)").eq("is_active", true).order("created_at")),
   ]);
 
   const tx = (txns ?? []) as any[];
@@ -342,9 +357,10 @@ export async function loadFullContext(supabase: any): Promise<any> {
       return [{ category: b.category, limit: b.limit, last3, action: "AUGMENTER", suggested: ceil10(Math.max(median(amounts), floor)),
         reason: "dépassé 3 mois de suite : le budget est irréaliste" }];
     }
-    if (amounts.every((v: number) => v < b.limit * 0.7)) {
+    // Aucune dépense depuis 3 mois : rien à conclure (budget de précaution, cadeaux…).
+    if (amounts.every((v: number) => v < b.limit * 0.7) && Math.max(...amounts) > 0) {
       const sug = ceil10(Math.max(Math.max(...amounts) * 1.1, floor));
-      if (sug < b.limit) return [{ category: b.category, limit: b.limit, last3, action: "BAISSER", suggested: sug, reason: "largement sous le budget 3 mois de suite : de la marge à récupérer" }];
+      if (sug >= 10 && sug < b.limit) return [{ category: b.category, limit: b.limit, last3, action: "BAISSER", suggested: sug, reason: "largement sous le budget 3 mois de suite : de la marge à récupérer" }];
     }
     const spikes = (h?.outliers ?? []).filter((o: any) => last3.some((x: any) => x.key === o.key));
     if (spikes.length === 1 && amounts.filter((v: number) => v > b.limit * 1.05).length === 1) {
@@ -359,7 +375,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
     const L = (longs ?? []) as any[];
     if (!L.length) return [];
     const ids = L.map((l) => l.id);
-    const recIds = L.map((l) => l.recurring_transaction_id).filter(Boolean);
+    const recIds = L.flatMap((l) => [l.recurring_transaction_id, l.final_recurring_id]).filter(Boolean);
     const [linked, gen] = await Promise.all([
       safe(supabase.from("transactions").select("id, amount, long_budget_id, recurring_transaction_id").in("long_budget_id", ids)),
       recIds.length ? safe(supabase.from("transactions").select("id, amount, long_budget_id, recurring_transaction_id").in("recurring_transaction_id", recIds)) : Promise.resolve([]),
@@ -369,7 +385,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
     for (const t of [...(linked ?? []), ...(gen ?? [])] as any[]) {
       if (seen.has(t.id)) continue;
       seen.add(t.id);
-      const lb = t.long_budget_id ?? L.find((l) => l.recurring_transaction_id && l.recurring_transaction_id === t.recurring_transaction_id)?.id;
+      const lb = t.long_budget_id ?? L.find((l) => t.recurring_transaction_id && [l.recurring_transaction_id, l.final_recurring_id].includes(t.recurring_transaction_id))?.id;
       if (lb) paidBy[lb] = (paidBy[lb] ?? 0) + Number(t.amount);
     }
     const today = isoDay(now);

@@ -52,7 +52,7 @@ export async function loadBase() {
     supabase.from("recurring_transactions")
       .select("id,title,amount,transaction_type,frequency_type,repeat_interval,next_due_date,account_id,category_id,category:categories(name,icon_name,category_type)")
       .eq("is_active", true).order("next_due_date"),
-    supabase.from("long_budgets").select("id,title,category_id,recurring_transaction_id").eq("is_active", true).order("created_at"),
+    supabase.from("long_budgets").select("id,title,category_id,recurring_transaction_id,final_recurring_id").eq("is_active", true).order("created_at"),
     supabase.from("bank_operations").select("id,account_id,date,amount,type,label").eq("status", "pending").order("date", { ascending: false }).order("id").limit(300),
   ]);
   fail(acc.error, "Impossible de charger tes comptes.");
@@ -113,8 +113,27 @@ async function invoke(body) {
 const TX_COLS = "id,title,amount,transaction_type,date,notes,account_id,category_id,is_recurring,recurring_transaction_id,long_budget_id,category:categories(name,icon_name,category_type)";
 
 /** Liste : un mois donné (« 2026-12 »), ou recherche texte sur tout l'historique. */
+/** Toutes les lignes d'une requête : PostgREST en rend 1 000 au plus à la fois. */
+export async function allRows(make, msg = "Impossible de charger tes données.", max = 20000) {
+  const out = [];
+  for (let from = 0; from < max; from += 1000) {
+    const { data, error } = await make().range(from, from + 999);
+    fail(error, msg);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+  }
+  return out;
+}
+
 export async function listTransactions({ ym = null, search = "", limit = 300 } = {}) {
-  let q = supabase.from("transactions").select(TX_COLS).order("date", { ascending: false }).order("id", { ascending: false }).limit(limit);
+  if (limit > 1000) return (await allRows(() => txQuery({ ym, search }), "Impossible de charger l'historique.", limit)).slice(0, limit);
+  const { data, error } = await txQuery({ ym, search }).limit(limit);
+  fail(error, "Impossible de charger l'historique.");
+  return data || [];
+}
+
+function txQuery({ ym, search }) {
+  let q = supabase.from("transactions").select(TX_COLS).order("date", { ascending: false }).order("id", { ascending: false });
   if (search.trim()) {
     q = q.ilike("title", `%${search.trim().replace(/[%_]/g, "")}%`);
   } else if (ym) {
@@ -122,9 +141,7 @@ export async function listTransactions({ ym = null, search = "", limit = 300 } =
     const b = cycleBounds(ym);
     q = q.gte("date", b.start.toISOString()).lt("date", b.end.toISOString());
   }
-  const { data, error } = await q;
-  fail(error, "Impossible de charger l'historique.");
-  return data || [];
+  return q;
 }
 
 /**
@@ -134,12 +151,11 @@ export async function listTransactions({ ym = null, search = "", limit = 300 } =
 export async function monthlyTotals(endYm, n = 6) {
   const months = [];
   for (let i = n - 1; i >= 0; i--) months.push(shiftKey(endYm, -i));
-  const { data, error } = await supabase.from("transactions")
-    .select("amount,transaction_type,date")
+  const data = await allRows(() => supabase.from("transactions")
+    .select("id,amount,transaction_type,date")
     .in("transaction_type", ["INCOME", "EXPENSE"])
     .gte("date", cycleBounds(months[0]).start.toISOString()).lt("date", cycleBounds(endYm).end.toISOString())
-    .limit(10000);
-  fail(error, "Impossible de charger les graphiques.");
+    .order("id"), "Impossible de charger les graphiques.");
   const by = Object.fromEntries(months.map((k) => [k, { ym: k, income: 0, expense: 0 }]));
   for (const t of data || []) {
     const row = by[cycleKeyOf(t.date)];
@@ -411,9 +427,11 @@ export function nthDue(iso, freq, n) {
  * qui prélève automatiquement jusqu'à ce que tout soit payé.
  */
 export async function createLongBudget({ title, total, alreadyPaid = 0, dueDate = null, categoryId = null, installment = null }) {
-  let recId = null, due = dueDate || null;
+  let recId = null, finalId = null, due = dueDate || null;
   if (installment) {
-    const n = Math.max(1, Math.ceil((total - alreadyPaid) / installment.amount));
+    const plan = splitInstallments(total - alreadyPaid, installment.amount);
+    const n = plan.full;
+    installment = { ...installment, amount: plan.amount };
     const end = nthDue(installment.nextDate, installment.frequency, n - 1);
     const { data, error } = await supabase.from("recurring_transactions").insert({
       title, amount: installment.amount, account_id: installment.accountId, category_id: categoryId,
@@ -422,10 +440,22 @@ export async function createLongBudget({ title, total, alreadyPaid = 0, dueDate 
     }).select("id").single();
     fail(error, "Impossible de créer les prélèvements.");
     recId = data.id;
-    due = due || end;
+    let last = end;
+    if (plan.rest) { // dernière échéance plus petite : un seul prélèvement
+      last = nthDue(installment.nextDate, installment.frequency, n);
+      const { data: fin, error: e2 } = await supabase.from("recurring_transactions").insert({
+        title, amount: plan.rest, account_id: installment.accountId, category_id: categoryId,
+        frequency_type: installment.frequency, repeat_interval: 1, start_date: last, next_due_date: last, end_date: last,
+        transaction_type: "EXPENSE", is_active: true,
+      }).select("id").single();
+      fail(e2, "Impossible de créer la dernière échéance.");
+      finalId = fin.id;
+    }
+    due = due || last;
   }
   const { error } = await supabase.from("long_budgets").insert({
     title, total_amount: total, already_paid: alreadyPaid, due_date: due, category_id: categoryId, recurring_transaction_id: recId,
+    ...(finalId ? { final_recurring_id: finalId } : {}),
   });
   fail(error, "Impossible de créer le budget long terme.");
   if (recId) await processRecurring();
@@ -436,10 +466,19 @@ export async function updateLongBudget(id, fields) {
   fail(error, "Impossible de modifier le budget long terme.");
 }
 
+/** 1 000 € à 300 € → { full: 3, amount: 300, rest: 100 } : jamais plus que ce qui reste dû. */
+export function splitInstallments(rest, amount) {
+  const r = Math.round(rest * 100) / 100;
+  if (amount >= r) return { full: 1, amount: r, rest: 0 };
+  const full = Math.floor((r + 0.004) / amount);
+  const left = Math.round((r - full * amount) * 100) / 100;
+  return { full, amount, rest: left >= 0.01 ? left : 0 };
+}
+
 /** Supprime (masque) le budget long terme et arrête ses prélèvements. */
 export async function deleteLongBudget(lb) {
   const { error } = await supabase.from("long_budgets").update({ is_active: false }).eq("id", lb.id);
   fail(error, "Impossible de supprimer le budget long terme.");
-  const rec = state.longBudgets.find((x) => x.id === lb.id)?.recurring_transaction_id;
-  if (rec) await stopRecurring(rec);
+  const row = state.longBudgets.find((x) => x.id === lb.id);
+  for (const rec of [row?.recurring_transaction_id, row?.final_recurring_id].filter(Boolean)) await stopRecurring(rec);
 }

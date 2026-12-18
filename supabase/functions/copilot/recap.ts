@@ -5,7 +5,7 @@
 
 // deno-lint-ignore-file no-explicit-any
 
-import { askGemini, PERSONA } from "../_shared/coach.ts";
+import { fetchAll, askGemini, PERSONA } from "../_shared/coach.ts";
 import { clampDay, cycleBounds, cycleKeyOf, cycleLabel, shiftKey } from "../_shared/cycle.ts";
 
 const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
@@ -22,8 +22,8 @@ export async function computeRecap(sb: any, ymIn: string | null, geminiKey = "")
   const [y, m] = ym.split("-").map(Number);
   const b = { y, m, start: cb.start, end: cb.end, prev: pb.start, days: cb.days, prevYm: pb.key };
   const [txr, budr, objr] = await Promise.all([
-    sb.from("transactions").select("title,amount,transaction_type,date,category:categories(name,icon_name,is_essential)")
-      .in("transaction_type", ["INCOME", "EXPENSE"]).gte("date", b.prev.toISOString()).lt("date", b.end.toISOString()).limit(10000),
+    fetchAll(() => sb.from("transactions").select("id,title,amount,transaction_type,date,category:categories(name,icon_name,is_essential)")
+      .in("transaction_type", ["INCOME", "EXPENSE"]).gte("date", b.prev.toISOString()).lt("date", b.end.toISOString()).order("id")),
     sb.from("budgets").select("budget_limit,period_type,category:categories(name)").eq("period_type", "MONTHLY"),
     sb.from("objectives").select("title,target_amount,saved_amount").eq("is_active", true).eq("type", "SAVINGS"),
   ]);

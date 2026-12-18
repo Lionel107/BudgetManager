@@ -3,7 +3,7 @@
 //   • Sa clé privée est importée dans ce navigateur en mode NON EXTRACTIBLE (IndexedDB) :
 //     même l'app ne peut plus la relire. Elle signe des jetons de 5 minutes.
 //   • L'Edge Function « bank » relaie les demandes (lecture seulement), sans rien garder.
-import { supabase, state } from "./api.js";
+import { supabase, state, allRows } from "./api.js";
 import { cleanLabel } from "./bank-match.js";
 
 const isoDay = (d) => d.toISOString().slice(0, 10);
@@ -156,8 +156,12 @@ export async function toRows(raw, acc, since) {
 
 let running = null;
 /** Lit les nouvelles opérations. Renvoie { added, problems: [{ bank, code, message }] }, ou null si rien à faire. */
-export function syncBank({ auto = false } = {}) {
-  running ??= doSync(auto).finally(() => { running = null; });
+export async function syncBank({ auto = false } = {}) {
+  if (running) {
+    if (auto) return running;
+    await running.catch(() => {}); // une lecture demandée repart avec les réglages du moment
+  }
+  running = doSync(auto).finally(() => { running = null; });
   return running;
 }
 
@@ -201,9 +205,22 @@ async function doSync(auto) {
       }
     }
   }
-  cfg.lastSync = Date.now();
-  // Relu avant d'écrire : l'utilisateur a pu débrancher sa banque pendant la lecture.
-  if (await loadBank()) await saveBank(cfg);
+  // Relu avant d'écrire : pendant la lecture, l'utilisateur a pu débrancher sa banque ou associer ses comptes.
+  // On ne reporte que ce que la lecture a appris (dates de lecture, accord expiré).
+  const now = await loadBank();
+  if (now) {
+    for (const link of now.links || []) {
+      const was = cfg.links.find((l) => l.sessionId === link.sessionId);
+      if (!was) continue;
+      if (was.expired) link.expired = true;
+      for (const acc of link.accounts) {
+        const a = was.accounts.find((x) => x.hash === acc.hash);
+        if (a?.lastSync && a.accountId === acc.accountId) acc.lastSync = a.lastSync;
+      }
+    }
+    now.lastSync = Date.now();
+    await saveBank(now);
+  }
   return { added, problems };
 }
 
@@ -227,7 +244,7 @@ export async function matchingData(ops) {
   const oldest = ops.reduce((m, o) => (o.date < m ? o.date : m), isoDay(new Date()));
   const from = isoDay(new Date(Date.parse(oldest) - 6 * 86400_000));
   const [near, habits, used] = await Promise.all([
-    supabase.from("transactions").select("id,title,amount,transaction_type,date,account_id,category_id").gte("date", from).limit(2000),
+    allRows(() => supabase.from("transactions").select("id,title,amount,transaction_type,date,account_id,category_id").gte("date", from).order("id")).then((data) => ({ data }), (error) => ({ error })),
     supabase.from("transactions").select("id,title,transaction_type,category_id").order("date", { ascending: false }).limit(1000),
     supabase.from("bank_operations").select("transaction_id").not("transaction_id", "is", null).limit(5000),
   ]);

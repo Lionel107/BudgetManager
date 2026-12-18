@@ -81,7 +81,8 @@ async function refresh() {
   } catch (e) {
     toast(e.message, "err");
   }
-  render();
+  // Le copilote n'affiche pas ces chiffres : le reconstruire effacerait le message en cours de saisie.
+  if (tab !== "copilot") render();
 }
 document.addEventListener("data-changed", refresh);
 // « Construire avec le copilote » depuis l'onglet Budget.
@@ -205,8 +206,8 @@ async function start() {
 
 /** Liens profonds (notifications) : ?tab=copilot, ?recap=2026-11. */
 function openFromLink() {
+  if (!location.search) return; // (URLSearchParams.size n'existe pas avant iOS 17)
   const q = new URLSearchParams(location.search);
-  if (!q.size) return;
   history.replaceState(null, "", location.pathname);
   const ym = q.get("recap");
   if (/^\d{4}-\d{2}$/.test(ym || "")) import("./js/views/recap.js").then((m) => m.openRecap(ym));

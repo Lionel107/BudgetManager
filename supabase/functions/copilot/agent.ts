@@ -182,6 +182,27 @@ function longBudget(c: Ctx, ref: any): any {
   return found;
 }
 
+/** 1 000 € à 300 € → 3 × 300 € puis 100 € (jamais plus que ce qui reste dû). */
+export function splitInstallments(rest: number, amount: number): { full: number; amount: number; rest: number } {
+  const r = Math.round(rest * 100) / 100;
+  if (amount >= r) return { full: 1, amount: r, rest: 0 };
+  const full = Math.floor((r + 0.004) / amount);
+  const left = Math.round((r - full * amount) * 100) / 100;
+  return { full, amount, rest: left >= 0.01 ? left : 0 };
+}
+
+/**
+ * Supprime les opérations générées par ces charges fixes AU MOMENT de leur création ([at] ± quelques minutes).
+ * Plus tard, les prélèvements réellement passés restent : on ne réécrit pas l'historique.
+ */
+async function purgeCreatedWith(c: Ctx, recIds: number[], at: unknown): Promise<{ removed: number; kept: number }> {
+  const all = must(await c.sb.from("transactions").select("id,created_at").in("recurring_transaction_id", recIds), "lecture") ?? [];
+  const t0 = Date.parse(String(at ?? ""));
+  const fresh = Number.isFinite(t0) ? all.filter((t: any) => Math.abs(Date.parse(t.created_at) - t0) < 10 * 60_000) : [];
+  for (const t of fresh) must(await c.sb.rpc("delete_transaction", { p_id: t.id }), "l'annulation");
+  return { removed: fresh.length, kept: all.length - fresh.length };
+}
+
 function addPeriod(iso: string, freq: string, n: number): string {
   const d = new Date(iso + "T12:00:00Z");
   if (freq === "WEEKLY") d.setUTCDate(d.getUTCDate() + 7 * n);
@@ -322,7 +343,7 @@ export async function execTool(c: Ctx, name: string, args: any, { confirmed = fa
       }).select("id").single(), "la création de la charge fixe");
       await c.sb.rpc("process_recurring_transactions"); // l'échéance du jour apparaît tout de suite
       return done(`${type === "INCOME" ? "Revenu régulier" : "Charge fixe"} : ${title} ${eur(amount)} ${FREQ_FR[freq]} (prochaine le ${shortDay(date)})`,
-        { name: "_annuler_charge_fixe", args: { id: row.id } });
+        { name: "_annuler_charge_fixe", args: { id: row.id, at: new Date().toISOString() } });
     }
 
     case "arreter_charge_fixe": {
@@ -337,9 +358,8 @@ export async function execTool(c: Ctx, name: string, args: any, { confirmed = fa
 
     case "_annuler_charge_fixe": {
       must(await c.sb.from("recurring_transactions").update({ is_active: false }).eq("id", Number(args.id)), "l'annulation");
-      const gen = must(await c.sb.from("transactions").select("id").eq("recurring_transaction_id", Number(args.id)), "lecture") ?? [];
-      for (const t of gen) must(await c.sb.rpc("delete_transaction", { p_id: t.id }), "l'annulation");
-      return done("Charge fixe annulée");
+      const n = await purgeCreatedWith(c, [Number(args.id)], args.at);
+      return done(n.kept ? `Charge fixe arrêtée (les ${n.kept} prélèvement${n.kept > 1 ? "s" : ""} déjà passé${n.kept > 1 ? "s" : ""} restent)` : "Charge fixe annulée");
     }
     case "_reactiver_charge_fixe": {
       must(await c.sb.from("recurring_transactions").update({ is_active: true }).eq("id", Number(args.id)), "la réactivation");
@@ -504,29 +524,37 @@ export async function execTool(c: Ctx, name: string, args: any, { confirmed = fa
       const already = args.deja_paye != null && args.deja_paye !== "" ? Math.max(0, Number(String(args.deja_paye).replace(",", ".")) || 0) : 0;
       if (already >= total) fail("déjà tout payé : rien à suivre");
       const cat = args.categorie ? category(c, args.categorie, "EXPENSE") : null;
-      let recId: number | null = null, due = args.echeance ? day(args.echeance, "") || null : null, detail = "";
+      let recId: number | null = null, finalId: number | null = null, due = args.echeance ? day(args.echeance, "") || null : null, detail = "";
       if (args.mensualite != null && args.mensualite !== "") {
         const amount = money(args.mensualite, "mensualité");
         const freq = ["MONTHLY", "WEEKLY", "YEARLY"].includes(args.frequence) ? args.frequence : "MONTHLY";
         const next = day(args.prochaine_date, c.today);
-        const n = Math.max(1, Math.ceil((total - already) / amount));
-        const end = addPeriod(next, freq, n - 1);
+        const plan = splitInstallments(total - already, amount);
+        const end = addPeriod(next, freq, plan.full - 1);
         const acc = account(c, args.compte);
+        const base = { title: titre, account_id: acc.id, category_id: cat?.id ?? null, frequency_type: freq, repeat_interval: 1, transaction_type: "EXPENSE", is_active: true };
         const row = must(await c.sb.from("recurring_transactions").insert({
-          title: titre, amount, account_id: acc.id, category_id: cat?.id ?? null, frequency_type: freq, repeat_interval: 1,
-          start_date: next, next_due_date: next, end_date: end, transaction_type: "EXPENSE", is_active: true,
+          ...base, amount: plan.amount, start_date: next, next_due_date: next, end_date: end,
         }).select("id").single(), "la création des prélèvements");
         recId = row.id;
-        due = due ?? end;
-        detail = ` · ${n} × ${eur(amount)} ${FREQ_FR[freq]}, jusqu'au ${shortDay(end)}`;
+        let last = end;
+        if (plan.rest) { // dernière échéance plus petite : un seul prélèvement
+          last = addPeriod(next, freq, plan.full);
+          finalId = must(await c.sb.from("recurring_transactions").insert({
+            ...base, amount: plan.rest, start_date: last, next_due_date: last, end_date: last,
+          }).select("id").single(), "la dernière échéance").id;
+        }
+        due = due ?? last;
+        detail = ` · ${plan.full} × ${eur(plan.amount)} ${FREQ_FR[freq]}${plan.rest ? ` puis ${eur(plan.rest)}` : ""}, jusqu'au ${shortDay(last)}`;
       }
       const lb = must(await c.sb.from("long_budgets").insert({
         title: titre, total_amount: total, already_paid: already, due_date: due, category_id: cat?.id ?? null, recurring_transaction_id: recId,
+        ...(finalId ? { final_recurring_id: finalId } : {}),
       }).select("id,title,category_id,recurring_transaction_id").single(), "la création du budget long terme");
       c.longs.push(lb);
       if (recId) await c.sb.rpc("process_recurring_transactions");
       return done(`Budget long terme : ${titre} ${eur(total)}${already ? ` (déjà ${eur(already)} payés)` : ""}${detail}${!recId && due ? ` · échéance ${shortDay(due)}` : ""}`,
-        { name: "_supprimer_budget_long", args: { id: lb.id, purge: true } });
+        { name: "_supprimer_budget_long", args: { id: lb.id, purge: true, at: new Date().toISOString() } });
     }
 
     case "payer_budget_long": {
@@ -546,15 +574,14 @@ export async function execTool(c: Ctx, name: string, args: any, { confirmed = fa
     case "_supprimer_budget_long":
     case "_reactiver_budget_long": {
       const on = name === "_reactiver_budget_long";
-      const row = must(await c.sb.from("long_budgets").select("id,title,recurring_transaction_id").eq("id", Number(args.id)).maybeSingle(), "lecture");
+      const row = must(await c.sb.from("long_budgets").select("id,title,recurring_transaction_id,final_recurring_id").eq("id", Number(args.id)).maybeSingle(), "lecture");
       if (!row) fail("budget long terme introuvable");
       must(await c.sb.from("long_budgets").update({ is_active: on }).eq("id", row.id), "la mise à jour");
-      if (row.recurring_transaction_id) {
-        must(await c.sb.from("recurring_transactions").update({ is_active: on }).eq("id", row.recurring_transaction_id), "les prélèvements");
-        if (args.purge) { // annulation juste après création : on retire aussi l'échéance générée aujourd'hui
-          const gen = must(await c.sb.from("transactions").select("id").eq("recurring_transaction_id", row.recurring_transaction_id), "lecture") ?? [];
-          for (const t of gen) must(await c.sb.rpc("delete_transaction", { p_id: t.id }), "l'annulation");
-        }
+      const recs = [row.recurring_transaction_id, row.final_recurring_id].filter(Boolean);
+      if (recs.length) {
+        must(await c.sb.from("recurring_transactions").update({ is_active: on }).in("id", recs), "les prélèvements");
+        // Annulation de la création : on retire seulement les échéances générées à ce moment-là.
+        if (args.purge) await purgeCreatedWith(c, recs, args.at);
       }
       return done(on ? `« ${row.title} » rétabli` : `« ${row.title} » supprimé`, on || args.purge ? undefined : { name: "_reactiver_budget_long", args: { id: row.id } });
     }

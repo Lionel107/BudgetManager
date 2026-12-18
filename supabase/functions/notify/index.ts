@@ -97,10 +97,10 @@ Deno.serve(async (req) => {
   let sent = 0, removed = 0;
   /** Envoie une fois (dédoublonné par notification_log) à tous les appareils concernés. */
   const notify = async (userId: string, kind: string, ref: string, msg: any, list: any[]) => {
-    if (!list.length) return;
+    if (!list.length) return false;
     const { data: fresh } = await sb.from("notification_log")
       .upsert({ user_id: userId, kind, ref }, { onConflict: "user_id,kind,ref", ignoreDuplicates: true }).select("ref");
-    if (!fresh?.length) return; // déjà envoyé
+    if (!fresh?.length) return false; // déjà envoyé
     for (const s of list) {
       try {
         await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
@@ -113,6 +113,7 @@ Deno.serve(async (req) => {
         } else console.error("push", e?.statusCode, String(e?.body ?? e).slice(0, 120));
       }
     }
+    return true;
   };
 
   for (const [userId, list] of byUser) {
@@ -141,18 +142,18 @@ Deno.serve(async (req) => {
         ]);
         const spent: Record<string, number> = {};
         for (const x of tx ?? []) spent[x.category_id] = (spent[x.category_id] ?? 0) + Number(x.amount);
-        // La plus préoccupante d'abord, une seule par passage
-        const worst = (budgets ?? []).map((b: any) => ({ ...b, s: spent[b.category_id] ?? 0, pct: (spent[b.category_id] ?? 0) / Number(b.budget_limit) }))
-          .filter((b: any) => Number(b.budget_limit) > 0 && b.pct >= 0.8).sort((a: any, b: any) => b.pct - a.pct)[0];
-        if (worst) {
+        // La plus préoccupante d'abord ; une seule NOUVELLE alerte par passage (les déjà envoyées sont sautées).
+        const hot = (budgets ?? []).map((b: any) => ({ ...b, s: spent[b.category_id] ?? 0, pct: (spent[b.category_id] ?? 0) / Number(b.budget_limit) }))
+          .filter((b: any) => Number(b.budget_limit) > 0 && b.pct >= 0.8).sort((a: any, b: any) => b.pct - a.pct);
+        for (const worst of hot) {
           const over = worst.pct >= 1;
           const name = worst.category?.name ?? "?";
           const left = Number(worst.budget_limit) - worst.s;
           const daysLeft = Math.max(0, Math.ceil((cyc.end.getTime() - Date.parse(t.ymd + "T00:00:00Z")) / 86400000) - 1);
-          await notify(userId, "budget", `${key}:${worst.id}:${over ? 100 : 80}`, over
+          if (await notify(userId, "budget", `${key}:${worst.id}:${over ? 100 : 80}`, over
             ? { title: `Budget ${name} dépassé`, body: `${eur(worst.s)} pour ${eur(Number(worst.budget_limit))} prévus. On regarde ensemble comment compenser ?`, url: "./?tab=copilot" }
             : { title: `Budget ${name} à ${Math.round(worst.pct * 100)} %`, body: `Il reste ${eur(left)} pour ${daysLeft} jour${daysLeft > 1 ? "s" : ""}. Tu gères 💪`, url: "./?tab=budget" },
-          list);
+          list)) break;
         }
       }
 

@@ -5,7 +5,7 @@
 //   3. Budgets long terme— crédit, paiement en plusieurs fois, projet : payé / reste / échéances.
 //   4. Charges fixes     — ce qui revient tout seul (loyer, abonnements…).
 // Les chiffres viennent du serveur (même calcul que le copilote).
-import { state, saveBudget, deleteBudget, suggestBudgets, createObjective, updateObjective, updateRecurringAmount, stopRecurring,
+import { state, splitInstallments, saveBudget, deleteBudget, suggestBudgets, createObjective, updateObjective, updateRecurringAmount, stopRecurring,
   createLongBudget, updateLongBudget, deleteLongBudget, createTransaction } from "../api.js";
 import { $, $$, esc, eur, catEmoji, parseAmount, shortDate, todayIso, openSheet, closeSheet, confirmSheet, toast, busy } from "../ui.js";
 import { openAdd, dataChanged } from "./add.js";
@@ -74,7 +74,7 @@ export function renderBudget(el) {
 
   // Ajustements calculés sur 3 mois complets (un mois exceptionnel ne suffit pas)
   const review = (s?.budgetReview || []).filter((r) => r.action !== "GARDER").map((r) => {
-    const b = budgets.find((x) => x.category === r.category);
+    const b = budgets.find((x) => x.category === r.category && x.period === "MONTHLY");
     return `
       <div class="tip">
         <span>💡 <strong>${esc(r.category)}</strong> : ${r.action === "AUGMENTER" ? "dépassé" : "largement sous le budget"} 3 mois de suite
@@ -392,7 +392,9 @@ function openLongEditor(l = null) {
       const out = $("#n-calc", el);
       if (!out) return;
       const total = parseAmount($("#n-total", el).value), paid = parseAmount($("#n-paid", el).value) || 0, amt = parseAmount($("#n-amount", el).value);
-      out.textContent = total > 0 && amt > 0 && total > paid ? `${Math.ceil((total - paid) / amt)} prélèvement(s) de ${eur(amt)}.` : "";
+      if (!(total > 0 && amt > 0 && total > paid)) { out.textContent = ""; return; }
+      const p = splitInstallments(total - paid, amt);
+      out.textContent = `${p.full} prélèvement${p.full > 1 ? "s" : ""} de ${eur(p.amount)}${p.rest ? `, puis un dernier de ${eur(p.rest)}` : ""}.`;
     };
     ["#n-total", "#n-paid", "#n-amount"].forEach((q) => $(q, el)?.addEventListener("input", calc));
 
