@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="robots" content="noindex" />
+  <meta name="referrer" content="no-referrer" />
+  <title>Retour de ta banque — Budget Manager</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Adresse de retour après la validation chez la banque (Enable Banking). -->
+  <main class="screen"><div class="auth-box">
+    <div class="logo">€</div>
+    <h1 id="t">Un instant…</h1>
+    <p class="muted" id="m"></p>
+    <button class="btn hidden" id="copy">Copier le code</button>
+    <a class="btn ghost hidden" id="back" href="./">Ouvrir Budget Manager</a>
+  </div></main>
+  <script>
+    (function () {
+      var $ = function (id) { return document.getElementById(id); };
+      var q = new URLSearchParams(location.search);
+      var state = q.get("state"), code = q.get("code"), error = q.get("error");
+      history.replaceState(null, "", location.pathname); // le code ne reste pas dans l'historique
+      var mine = null;
+      try { mine = JSON.parse(localStorage.getItem("bm_bank_pending") || "null"); } catch (e) {}
+      if (mine && state && mine.state === state) {
+        // Même navigateur que l'app : on y retourne tout seul.
+        localStorage.setItem("bm_bank_return", JSON.stringify(error ? { state: state, error: error } : { state: state, code: code }));
+        location.replace("./?bank=1");
+        return;
+      }
+      $("back").classList.remove("hidden");
+      if (error || !code || !state) {
+        $("t").textContent = error ? "Connexion annulée" : "Rien à faire ici";
+        $("m").textContent = error ? "Ta banque n'a rien partagé. Retourne dans l'app pour réessayer." : "Cette page sert uniquement au retour de ta banque.";
+        return;
+      }
+      // iPhone : l'app installée et Safari ne partagent rien, il faut passer le code à la main.
+      $("t").textContent = "C'est validé ✓";
+      $("m").textContent = "Dernier geste : copie ce code, retourne dans l'app Budget sur ton écran d'accueil, puis colle-le.";
+      $("back").classList.add("hidden");
+      $("copy").classList.remove("hidden");
+      $("copy").onclick = function () {
+        var txt = "BM1." + state + "." + encodeURIComponent(code);
+        var ok = function () { $("copy").textContent = "Copié ✓ — retourne dans l'app"; };
+        var manual = function () { window.prompt("Copie ce code :", txt); };
+        if (navigator.clipboard) navigator.clipboard.writeText(txt).then(ok, manual); else manual();
+      };
+    })();
+  </script>
+</body>
+</html>

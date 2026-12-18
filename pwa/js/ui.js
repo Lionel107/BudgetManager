@@ -63,8 +63,14 @@ const NAME_EMOJI = [
   [/assur/i, "🛡️"], [/impôt|impot|tax/i, "🧾"], [/enfant|bébé|bebe/i, "🧸"], [/animal|chien|chat/i, "🐾"],
   [/sport/i, "🏋️"], [/cadeau/i, "🎁"], [/banque|frais/i, "🏦"],
 ];
+/** Emojis proposés pour une nouvelle catégorie. */
+export const CAT_CHOICES = ["🛒", "🍽️", "🚗", "🏠", "🎮", "💊", "🛍️", "🎓", "✈️", "📱", "⚡", "🛡️",
+  "🧸", "🐾", "🏋️", "🎁", "☕", "🍺", "💇", "📚", "🎵", "🚬", "🔧", "🌱", "💼", "💻", "📈", "💰"];
+
 export function catEmoji(cat) {
   if (!cat) return "💸";
+  // Emoji choisi à la création (rangé dans icon_name) : prioritaire.
+  if (cat.icon_name && /\p{Extended_Pictographic}/u.test(cat.icon_name)) return cat.icon_name;
   for (const [re, e] of NAME_EMOJI) if (re.test(cat.name || "")) return e;
   return ICON_EMOJI[cat.icon_name] || (cat.category_type === "INCOME" ? "💰" : "💸");
 }

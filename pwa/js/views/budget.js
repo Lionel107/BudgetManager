@@ -1,10 +1,13 @@
-// Onglet Budget : 3 sections simples.
+// Onglet Budget : 4 sections simples.
 //   1. Budgets du mois   — une barre par catégorie ; toucher = changer le montant.
+//                          + suggestions d'ajustement (3 mois complets, calculées par le serveur).
 //   2. Objectifs         — « Vacances : 600 / 1 500 € » ; toucher = ajouter de l'argent.
-//   3. Charges fixes     — ce qui revient tout seul (loyer, abonnements…).
+//   3. Budgets long terme— crédit, paiement en plusieurs fois, projet : payé / reste / échéances.
+//   4. Charges fixes     — ce qui revient tout seul (loyer, abonnements…).
 // Les chiffres viennent du serveur (même calcul que le copilote).
-import { state, saveBudget, deleteBudget, suggestBudgets, createObjective, updateObjective, updateRecurringAmount, stopRecurring } from "../api.js";
-import { $, $$, esc, eur, catEmoji, parseAmount, shortDate, openSheet, closeSheet, confirmSheet, toast, busy } from "../ui.js";
+import { state, saveBudget, deleteBudget, suggestBudgets, createObjective, updateObjective, updateRecurringAmount, stopRecurring,
+  createLongBudget, updateLongBudget, deleteLongBudget, createTransaction } from "../api.js";
+import { $, $$, esc, eur, catEmoji, parseAmount, shortDate, todayIso, openSheet, closeSheet, confirmSheet, toast, busy } from "../ui.js";
 import { openAdd, dataChanged } from "./add.js";
 
 const PERIOD = { MONTHLY: "", YEARLY: " / an", WEEKLY: " / sem." };
@@ -49,6 +52,37 @@ export function renderBudget(el) {
       </button>`;
   }).join("");
 
+  const longs = s?.longBudgets || [];
+  const longRows = longs.map((l) => {
+    const pct = Math.min(100, l.pct || 0);
+    const done = l.status === "TERMINÉ";
+    const warn = l.status === "EN_RETARD" || l.status === "ÉCHÉANCE_DÉPASSÉE";
+    const sub = done ? "Tout est payé 🎉"
+      : l.installment ? `${eur(l.installment.amount)} ${FREQ[l.installment.frequency] || ""} · prochaine le ${shortDate(l.installment.nextDue)}${l.installment.left ? ` · encore ${l.installment.left}` : ""}`
+      : l.neededPerMonth ? `~${eur(l.neededPerMonth)}/mois pour finir le ${shortDate(l.dueDate)}`
+      : l.dueDate ? `Échéance le ${shortDate(l.dueDate)}` : `Reste ${eur(l.remaining)}`;
+    return `
+      <button class="budget" data-l="${l.id}">
+        <span class="ico">${done ? "🎉" : "📆"}</span>
+        <span class="budget-main">
+          <span class="row"><strong>${esc(l.title)}</strong><span>${eur(l.paid)} <small>/ ${eur(l.total)}</small></span></span>
+          <span class="bar long ${warn ? "warn" : ""}"><i style="width:${pct}%"></i></span>
+          <small class="${warn ? "warn" : ""}">${done ? "" : `Reste ${eur(l.remaining)} · `}${sub}</small>
+        </span>
+      </button>`;
+  }).join("");
+
+  // Ajustements calculés sur 3 mois complets (un mois exceptionnel ne suffit pas)
+  const review = (s?.budgetReview || []).filter((r) => r.action !== "GARDER").map((r) => {
+    const b = budgets.find((x) => x.category === r.category);
+    return `
+      <div class="tip">
+        <span>💡 <strong>${esc(r.category)}</strong> : ${r.action === "AUGMENTER" ? "dépassé" : "largement sous le budget"} 3 mois de suite
+          (${r.last3.map((x) => eur(x.amount)).join(", ")}). Passer de ${eur(r.limit)} à <strong>${eur(r.suggested)}</strong> ?</span>
+        ${b ? `<button class="chip-btn" data-tip="${b.id}" data-amt="${r.suggested}">Appliquer</button>` : ""}
+      </div>`;
+  }).join("");
+
   const fixed = state.recurring;
   const fixedRows = fixed.map((r) => `
     <button class="row-btn" data-r="${r.id}">
@@ -60,6 +94,13 @@ export function renderBudget(el) {
   el.innerHTML = `
     <header class="page-head"><h1>Budget</h1></header>
 
+    <button class="build-card" data-build>
+      <span class="ico">🧭</span>
+      <span class="row-main"><strong>${budgets.length ? "Revoir mon budget avec l'IA" : "Construire mon budget avec l'IA"}</strong>
+        <small>Quelques questions, puis un plan réaliste que tu valides et ajustes</small></span>
+      <span class="chev">›</span>
+    </button>
+
     <section class="card">
       <div class="card-head"><h3>Budgets du mois</h3>${budgets.length ? `<button class="chip-btn" data-add-b>+ Ajouter</button>` : ""}</div>
       ${monthly.length ? `
@@ -69,6 +110,7 @@ export function renderBudget(el) {
         <p class="empty">Un budget = une limite par catégorie (ex. 400 € de courses par mois).</p>
         <button class="btn" data-suggest>✨ Proposer mes budgets</button>
         <button class="btn ghost" data-add-b>Ajouter à la main</button>` : `<p class="empty"><span class="skeleton"></span></p>`)}
+      ${review}
     </section>
 
     <section class="card">
@@ -77,14 +119,28 @@ export function renderBudget(el) {
     </section>
 
     <section class="card">
+      <div class="card-head"><h3>Budgets long terme</h3><button class="chip-btn" data-add-l>+ Nouveau</button></div>
+      ${longRows || `<p class="empty">Un crédit, un achat en plusieurs fois, des travaux à financer ? Suis ce qui est payé, ce qui reste et les échéances.</p>`}
+    </section>
+
+    <section class="card">
       <div class="card-head"><h3>Charges fixes</h3><button class="chip-btn" data-add-r>+ Ajouter</button></div>
       ${s?.fixedChargesMonthly ? `<p class="muted">≈ ${eur(s.fixedChargesMonthly)} par mois au total</p>` : ""}
       ${fixedRows || `<p class="empty">Loyer, abonnements, salaire… ajoute-les une fois, ils s'enregistreront tout seuls.</p>`}
     </section>`;
 
+  $("[data-build]", el).onclick = () => document.dispatchEvent(new CustomEvent("ask-copilot", {
+    detail: budgets.length ? "Aide-moi à revoir mon budget et mes objectifs" : "Construis mon budget avec moi",
+  }));
   $$("[data-add-b]", el).forEach((b) => b.onclick = () => openBudgetEditor());
   $("[data-suggest]", el)?.addEventListener("click", (e) => openSuggestions(e.currentTarget));
   $("[data-add-o]", el).onclick = () => openObjectiveEditor();
+  $("[data-add-l]", el).onclick = () => openLongEditor();
+  $$("[data-l]", el).forEach((b) => b.onclick = () => openLong(longs.find((x) => x.id === Number(b.dataset.l))));
+  $$("[data-tip]", el).forEach((b) => b.onclick = () => busy(b, async () => {
+    await saveBudget({ id: Number(b.dataset.tip), amount: Number(b.dataset.amt) });
+    toast("Budget ajusté ✓"); dataChanged();
+  }));
   $("[data-add-r]", el).onclick = () => openAdd({ preset: { recurring: true } });
   $$("[data-b]", el).forEach((b) => b.onclick = () => openBudgetEditor(budgets.find((x) => x.id === Number(b.dataset.b))));
   $$("[data-o]", el).forEach((b) => b.onclick = () => openObjective(objectives.find((x) => x.id === Number(b.dataset.o))));
@@ -243,5 +299,123 @@ function openRecurring(r) {
       try { await stopRecurring(r.id); toast("Arrêté"); dataChanged(); }
       catch (err) { toast(err.message, "err"); }
     };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Budgets long terme
+// ---------------------------------------------------------------------------
+function openLong(l) {
+  if (!l) return;
+  const info = [
+    ["Payé", `${eur(l.paid)} sur ${eur(l.total)} (${l.pct} %)`],
+    ["Reste à payer", eur(l.remaining)],
+    l.installment ? ["Prélèvements", `${eur(l.installment.amount)} ${FREQ[l.installment.frequency] || ""}, prochain le ${shortDate(l.installment.nextDue)}`] : null,
+    l.installment?.left ? ["Échéances restantes", String(l.installment.left)] : null,
+    l.dueDate ? ["Fin prévue", shortDate(l.dueDate)] : null,
+    l.neededPerMonth ? ["Pour finir à temps", `~${eur(l.neededPerMonth)} par mois`] : null,
+  ].filter(Boolean);
+  openSheet(`
+    <h2>📆 ${esc(l.title)}</h2>
+    <div class="bar big long"><i style="width:${Math.min(100, l.pct)}%"></i></div>
+    <dl class="kv">${info.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+    ${l.status === "TERMINÉ" ? "" : `
+      <label>Ajouter un paiement</label>
+      <div class="inline">
+        <input id="l-pay" inputmode="decimal" placeholder="Montant" />
+        <button class="btn" id="l-pay-go">Ajouter</button>
+      </div>
+      <p class="hint">Il sera enregistré comme dépense du jour et comptera dans « payé ».</p>`}
+    <button class="btn ghost" id="l-edit">Modifier</button>
+    <button class="btn ghost danger-text" id="l-del">Supprimer</button>`,
+  (el) => {
+    $("#l-pay-go", el)?.addEventListener("click", (e) => busy(e.currentTarget, async () => {
+      const amount = parseAmount($("#l-pay", el).value);
+      if (!(amount > 0)) { toast("Indique un montant.", "err"); return; }
+      const meta = state.longBudgets.find((x) => x.id === l.id);
+      await createTransaction({ accountId: state.accounts[0].id, title: l.title, amount, type: "EXPENSE", date: todayIso(),
+        categoryId: meta?.category_id ?? null, notes: null, longBudgetId: l.id });
+      toast("Paiement ajouté ✓"); closeSheet(); dataChanged();
+    }));
+    $("#l-edit", el).onclick = () => openLongEditor(l);
+    $("#l-del", el).onclick = async () => {
+      const auto = state.longBudgets.find((x) => x.id === l.id)?.recurring_transaction_id;
+      if (!(await confirmSheet(`Supprimer « ${l.title} » ?`, auto ? "Les prélèvements automatiques s'arrêtent aussi. Les paiements déjà faits restent dans l'historique." : "Les paiements déjà faits restent dans l'historique.", "Supprimer"))) { openLong(l); return; }
+      try { await deleteLongBudget(l); toast("Supprimé"); dataChanged(); } catch (e) { toast(e.message, "err"); }
+    };
+  });
+}
+
+function openLongEditor(l = null) {
+  const cats = state.categories.filter((c) => c.category_type === "EXPENSE");
+  openSheet(`
+    <h2>${l ? "Modifier" : "Nouveau budget long terme"}</h2>
+    <label>C'est quoi ?</label>
+    <input id="n-title" maxlength="120" placeholder="Ex. Crédit auto, Canapé en 4x, Travaux" value="${esc(l?.title ?? "")}" />
+    <label>Montant total</label>
+    <input id="n-total" inputmode="decimal" placeholder="Ex. 1200" value="${l ? esc(String(l.total).replace(".", ",")) : ""}" />
+    ${l ? `
+      <label>Échéance <span class="muted">(facultatif)</span></label>
+      <input id="n-due" type="date" value="${l.dueDate ?? ""}" />` : `
+      <label>Déjà payé <span class="muted">(facultatif)</span></label>
+      <input id="n-paid" inputmode="decimal" placeholder="0" />
+      <div class="seg" id="n-kind">
+        <button type="button" data-k="auto" class="on">Prélèvements réguliers</button>
+        <button type="button" data-k="free">Je paie quand je peux</button>
+      </div>
+      <div id="n-auto">
+        <label>Montant de chaque prélèvement</label>
+        <input id="n-amount" inputmode="decimal" placeholder="Ex. 300" />
+        <label>Rythme</label>
+        <select id="n-freq"><option value="MONTHLY">Chaque mois</option><option value="WEEKLY">Chaque semaine</option><option value="YEARLY">Chaque année</option></select>
+        <label>Prochain prélèvement</label>
+        <input id="n-next" type="date" value="${todayIso()}" />
+        <p class="hint" id="n-calc"></p>
+      </div>
+      <div id="n-free" class="hidden">
+        <label>À finir pour quand ? <span class="muted">(facultatif)</span></label>
+        <input id="n-due" type="date" />
+      </div>
+      <label>Catégorie <span class="muted">(facultatif)</span></label>
+      <select id="n-cat"><option value="">—</option>${cats.map((c) => `<option value="${c.id}">${catEmoji(c)} ${esc(c.name)}</option>`).join("")}</select>`}
+    <button class="btn" id="n-save">${l ? "Enregistrer" : "Créer"}</button>`,
+  (el) => {
+    let kind = "auto";
+    $$("#n-kind [data-k]", el).forEach((b) => b.onclick = () => {
+      kind = b.dataset.k;
+      $$("#n-kind [data-k]", el).forEach((x) => x.classList.toggle("on", x === b));
+      $("#n-auto", el).classList.toggle("hidden", kind !== "auto");
+      $("#n-free", el).classList.toggle("hidden", kind !== "free");
+    });
+    // Aperçu : nombre d'échéances (simple division, le reste se fait côté serveur)
+    const calc = () => {
+      const out = $("#n-calc", el);
+      if (!out) return;
+      const total = parseAmount($("#n-total", el).value), paid = parseAmount($("#n-paid", el).value) || 0, amt = parseAmount($("#n-amount", el).value);
+      out.textContent = total > 0 && amt > 0 && total > paid ? `${Math.ceil((total - paid) / amt)} prélèvement(s) de ${eur(amt)}.` : "";
+    };
+    ["#n-total", "#n-paid", "#n-amount"].forEach((q) => $(q, el)?.addEventListener("input", calc));
+
+    $("#n-save", el).onclick = (e) => busy(e.currentTarget, async () => {
+      const title = $("#n-title", el).value.trim();
+      const total = parseAmount($("#n-total", el).value);
+      if (!title) { toast("Donne-lui un nom.", "err"); return; }
+      if (!(total > 0)) { toast("Indique le montant total.", "err"); return; }
+      if (l) {
+        await updateLongBudget(l.id, { title, total_amount: total, due_date: $("#n-due", el).value || null });
+      } else {
+        const paid = Math.max(0, parseAmount($("#n-paid", el).value) || 0);
+        if (paid >= total) { toast("Déjà tout payé : rien à suivre 🙂", "err"); return; }
+        const categoryId = Number($("#n-cat", el).value) || null;
+        let installment = null;
+        if (kind === "auto") {
+          const amount = parseAmount($("#n-amount", el).value);
+          if (!(amount > 0)) { toast("Indique le montant de chaque prélèvement.", "err"); return; }
+          installment = { amount, frequency: $("#n-freq", el).value, nextDate: $("#n-next", el).value || todayIso(), accountId: state.accounts[0].id };
+        }
+        await createLongBudget({ title, total, alreadyPaid: paid, dueDate: kind === "free" ? ($("#n-due", el).value || null) : null, categoryId, installment });
+      }
+      toast("Enregistré ✓"); closeSheet(); dataChanged();
+    });
   });
 }

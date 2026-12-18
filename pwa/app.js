@@ -1,12 +1,13 @@
 // Budget Manager — app mobile (PWA). Point d'entrée : connexion, premier lancement,
 // onglets, rafraîchissement. Chaque écran vit dans js/views/.
-import { supabase, state, loadBase, loadSummary, cachedSummary, processRecurring, authError, saveProfile, createAccount } from "./js/api.js";
+import { supabase, state, loadBase, loadSummary, cachedSummary, processRecurring, authError, saveProfile, createAccount, pushStatus, enablePush, disablePush, setEveningReminder, eveningReminder } from "./js/api.js";
 import { $, $$, esc, parseAmount, closeSheet, openSheet, toast, busy } from "./js/ui.js";
 import { openAdd } from "./js/views/add.js";
 import { loadHome, renderHome } from "./js/views/home.js";
-import { loadHistory, renderHistory } from "./js/views/history.js";
+import { loadHistory, renderHistory, resetHistoryMonth } from "./js/views/history.js";
 import { renderBudget } from "./js/views/budget.js";
-import { loadChat, clearChat, renderCopilot } from "./js/views/copilot.js";
+import { renderBankSettings, autoSync, resumeBank } from "./js/views/bank.js";
+import { loadChat, clearChat, renderCopilot, startWith } from "./js/views/copilot.js";
 
 const show = (el) => el.classList.remove("hidden");
 const hide = (el) => el.classList.add("hidden");
@@ -83,10 +84,12 @@ async function refresh() {
   render();
 }
 document.addEventListener("data-changed", refresh);
+// « Construire avec le copilote » depuis l'onglet Budget.
+document.addEventListener("ask-copilot", (e) => { startWith(e.detail); go("copilot"); });
 
 // Retour dans l'app après un moment : les chiffres ont pu changer (PC, minuit…).
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && startedFor && Date.now() - lastRefresh > 60_000) refresh();
+  if (document.visibilityState === "visible" && startedFor && Date.now() - lastRefresh > 60_000) refresh().then(autoSync);
 });
 
 // ===================== RÉGLAGES =====================
@@ -99,18 +102,65 @@ document.addEventListener("click", (e) => {
     <label>Mon revenu mensuel</label>
     <input id="s-income" inputmode="decimal" placeholder="Ex. 2000" value="${income ? esc(String(income).replace(".", ",")) : ""}" />
     <p class="hint">Sert à calculer ce qu'il te reste tant que ton salaire du mois n'est pas tombé.</p>
+    <label>Mon mois commence le</label>
+    <select id="s-cycle">${Array.from({ length: 28 }, (_, i) => i + 1).map((d) =>
+      `<option value="${d}" ${d === (Number(state.profile?.cycle_start_day) || 1) ? "selected" : ""}>${d === 1 ? "1er (début du mois)" : `${d} du mois`}</option>`).join("")}</select>
+    <p class="hint">Le jour où tombe ta paie. Ton « mois » (budgets, reste à dépenser, récap) va de ce jour-là au suivant.</p>
     <button class="btn" id="s-save">Enregistrer</button>
+    <h3 class="set-title">🏦 Ma banque</h3>
+    <div id="s-bank"><p class="muted"><span class="skeleton"></span></p></div>
+    <h3 class="set-title">🔔 Notifications</h3>
+    <div id="s-push"><p class="muted"><span class="skeleton"></span></p></div>
     <button class="btn ghost danger-text" id="s-logout">Se déconnecter</button>
-    <p class="hint center">Les fonctions avancées (export, catégories, analyses détaillées) sont dans l'application PC.</p>`,
+    <p class="hint center">Les fonctions avancées (export, analyses détaillées) sont dans l'application PC.</p>`,
   (el) => {
     $("#s-save", el).onclick = (ev) => busy(ev.currentTarget, async () => {
       const v = parseAmount($("#s-income", el).value);
-      await saveProfile({ monthly_income: Number.isFinite(v) && v > 0 ? v : null });
+      const cycle = Number($("#s-cycle", el).value) || 1;
+      const cycleChanged = cycle !== (Number(state.profile?.cycle_start_day) || 1);
+      await saveProfile({ monthly_income: Number.isFinite(v) && v > 0 ? v : null, cycle_start_day: cycle });
+      state.profile = { ...(state.profile || {}), cycle_start_day: cycle }; // les écrans suivent tout de suite
+      if (cycleChanged) resetHistoryMonth();
       toast("Enregistré ✓"); closeSheet(); refresh();
     });
     $("#s-logout", el).onclick = async () => { closeSheet(); await supabase.auth.signOut(); };
+    renderPush($("#s-push", el));
+    renderBankSettings($("#s-bank", el));
   });
 });
+
+/** Réglage des notifications : l'état dépend du téléphone (iPhone : app installée obligatoire). */
+async function renderPush(box) {
+  let st;
+  try { st = await pushStatus(); } catch { st = "unsupported"; }
+  const what = `<ul class="push-list"><li>🌙 Le soir, si tu n'as rien noté de la journée</li><li>⚠️ Quand un budget approche de sa limite</li><li>🎁 Le 1er du mois, ton récap</li></ul>`;
+  if (st === "unsupported") { box.innerHTML = `<p class="hint">Ce navigateur ne gère pas les notifications.</p>`; return; }
+  if (st === "ios-install") {
+    box.innerHTML = `${what}<p class="hint">Sur iPhone, ajoute d'abord l'app à l'écran d'accueil : touche <strong>Partager</strong> ⬆️ puis <strong>« Sur l'écran d'accueil »</strong>. Ouvre-la depuis l'icône et reviens ici.</p>`;
+    return;
+  }
+  if (st === "denied") { box.innerHTML = `<p class="hint">Les notifications sont bloquées pour cette app. Autorise-les dans les réglages du téléphone, puis reviens ici.</p>`; return; }
+  if (st === "off") {
+    box.innerHTML = `${what}<button class="btn ghost" id="p-on">Activer les notifications</button>`;
+    $("#p-on", box).onclick = (ev) => busy(ev.currentTarget, async () => {
+      await enablePush(true);
+      toast("Notifications activées 🔔");
+      renderPush(box);
+    });
+    return;
+  }
+  const evening = await eveningReminder().catch(() => true);
+  box.innerHTML = `
+    <label class="check"><input type="checkbox" id="p-evening" ${evening ? "checked" : ""}> Rappel du soir (20 h) si rien n'est noté</label>
+    <p class="hint">Alertes de budget et récap du mois : toujours actifs tant que les notifications sont activées.</p>
+    <button class="btn ghost" id="p-off">Désactiver les notifications</button>`;
+  $("#p-evening", box).onchange = (ev) => setEveningReminder(ev.target.checked).then(() => toast("Enregistré ✓")).catch((e) => toast(e.message, "err"));
+  $("#p-off", box).onclick = (ev) => busy(ev.currentTarget, async () => {
+    await disablePush();
+    toast("Notifications désactivées");
+    renderPush(box);
+  });
+}
 
 // ===================== PREMIER LANCEMENT =====================
 // Deux questions, pas de formulaire : le reste se règle plus tard, si on veut.
@@ -149,6 +199,20 @@ async function start() {
   // Récurrences dues d'abord (loyer du jour…), puis les chiffres à jour.
   await processRecurring();
   await refresh();
+  openFromLink();
+  autoSync();
+}
+
+/** Liens profonds (notifications) : ?tab=copilot, ?recap=2026-11. */
+function openFromLink() {
+  const q = new URLSearchParams(location.search);
+  if (!q.size) return;
+  history.replaceState(null, "", location.pathname);
+  const ym = q.get("recap");
+  if (/^\d{4}-\d{2}$/.test(ym || "")) import("./js/views/recap.js").then((m) => m.openRecap(ym));
+  if (q.has("bank")) resumeBank();
+  const t = q.get("tab");
+  if (t && views[t]) go(t);
 }
 
 async function route(session) {

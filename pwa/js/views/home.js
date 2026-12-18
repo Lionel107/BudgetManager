@@ -1,8 +1,11 @@
 // Accueil : UNE réponse en 2 secondes — « combien il me reste ce mois-ci ? ».
 // Puis : ce qui mérite attention, mes comptes, mes dernières opérations.
 import { state, listTransactions, createAccount, transfer, correctBalance } from "../api.js";
-import { $, $$, esc, eur, catEmoji, dayLabel, parseAmount, currentYm, openSheet, closeSheet, toast, busy } from "../ui.js";
+import { $, $$, esc, eur, catEmoji, dayLabel, parseAmount, openSheet, closeSheet, toast, busy } from "../ui.js";
+import { currentKey } from "../cycle.js";
 import { openAdd, dataChanged } from "./add.js";
+import { bankCard, openBankCard } from "./bank.js";
+import { openRecap, previousYm, recapSeen } from "./recap.js";
 
 const SHOW_KEY = "bm_show_balances";
 let showBalances = localStorage.getItem(SHOW_KEY) === "1";
@@ -11,7 +14,7 @@ let recent = [];
 const ACCOUNT_TYPES = [["CHECKING", "Compte courant"], ["SAVINGS", "Épargne"], ["CASH", "Espèces"], ["CREDIT_CARD", "Carte de crédit"]];
 
 export async function loadHome() {
-  recent = (await listTransactions({ ym: currentYm(), limit: 5 })).filter((t) => t.transaction_type !== "TRANSFER").slice(0, 5);
+  recent = (await listTransactions({ ym: currentKey(), limit: 5 })).filter((t) => t.transaction_type !== "TRANSFER").slice(0, 5);
 }
 
 export function renderHome(el, { goHistory }) {
@@ -56,10 +59,12 @@ export function renderHome(el, { goHistory }) {
 
   el.innerHTML = `
     <header class="page-head">
-      <div><p class="muted">${hello}</p><h1>${s ? cap(s.month) : "Ce mois-ci"}</h1></div>
+      <div><p class="muted">${hello}</p><h1>${s ? cap(s.month) : "Ce mois-ci"}</h1>${s?.period ? `<p class="muted small">${esc(s.period)}</p>` : ""}</div>
       <button class="avatar" data-settings aria-label="Réglages">${esc((state.user?.email || "?")[0].toUpperCase())}</button>
     </header>
     ${hero}
+    ${bankCard()}
+    ${recapCard()}
     ${alertHtml}
     <section class="card">
       <div class="card-head">
@@ -84,6 +89,8 @@ export function renderHome(el, { goHistory }) {
     renderHome(el, { goHistory });
   };
   $("[data-all]", el).onclick = goHistory;
+  $("[data-recap]", el)?.addEventListener("click", () => openRecap(previousYm()));
+  $$("[data-bank-card]", el).forEach((b) => b.onclick = () => openBankCard(b));
   $("[data-new-acc]", el).onclick = () => openNewAccount();
   $("[data-transfer]", el)?.addEventListener("click", () => openTransfer());
   $$("[data-acc]", el).forEach((b) => b.onclick = () => openAccount(state.accounts.find((a) => a.id === Number(b.dataset.acc))));
@@ -96,12 +103,13 @@ export function txRow(t, { withDate = true } = {}) {
   const tr = t.transaction_type === "TRANSFER";
   const cat = t.category ? { ...t.category } : null;
   // Sous-titre : date · catégorie (sauf si le titre EST la catégorie) · 🔁
-  const sub = [withDate ? dayLabel(t.date) : "", cat && cat.name !== t.title ? esc(cat.name) : "", t.is_recurring ? "🔁" : ""]
+  const sub = [withDate ? dayLabel(t.date) : "", cat && cat.name !== t.title ? esc(cat.name) : "", t.is_recurring ? "🔁" : "", t.long_budget_id ? "📆" : ""]
     .filter(Boolean).join(" · ");
+  const note = t.notes ? `<small class="tx-note">💬 ${esc(t.notes)}</small>` : "";
   return `
     <button class="row-btn" ${tr ? "disabled" : `data-tx="${t.id}"`}>
       <span class="ico">${tr ? "⇄" : catEmoji(cat)}</span>
-      <span class="row-main"><strong>${esc(t.title)}</strong>${sub ? `<small>${sub}</small>` : ""}</span>
+      <span class="row-main"><strong>${esc(t.title)}</strong>${sub ? `<small>${sub}</small>` : ""}${note}</span>
       <span class="amt ${inc ? "inc" : tr ? "" : "exp"}">${inc ? "+" : tr ? "" : "−"}${eur(t.amount)}</span>
     </button>`;
 }
@@ -178,4 +186,19 @@ function openTransfer(fromId = state.accounts[0]?.id) {
       toast("Virement fait ✓"); closeSheet(); dataChanged();
     });
   });
+}
+
+/** Du 1er au 10 du mois : la carte « Ton récap de <mois dernier> est prêt ». */
+function recapCard() {
+  if (new Date().getDate() > 10) return "";
+  const ym = previousYm();
+  const name = new Date(`${ym}-15T12:00:00`).toLocaleDateString("fr-FR", { month: "long" });
+  const seen = recapSeen(ym);
+  return `
+    <button class="recap-card ${seen ? "seen" : ""}" data-recap>
+      <span class="ico">🎁</span>
+      <span class="row-main"><strong>${seen ? `Revoir ton récap de ${name}` : `Ton récap de ${name} est prêt !`}</strong>
+        <small>${seen ? "Tes chiffres du mois en un coup d'œil" : "Ta catégorie n°1, ta plus grosse dépense, ton épargne…"}</small></span>
+      <span class="chev">›</span>
+    </button>`;
 }

@@ -14,6 +14,8 @@
 
 // deno-lint-ignore-file no-explicit-any
 
+import { clampDay, cycleBounds, cycleKeyOf, cycleLabel, keysBetween, shiftKey } from "./cycle.ts";
+
 export const PERSONA = `Tu es le copilote budget de l'utilisateur : un pote calé en finances, détendu et chaleureux. Tu tutoies, tu parles simplement, avec un brin d'humour et 0 à 2 emojis.
 
 # Ta mission (passe avant tout le reste)
@@ -49,6 +51,12 @@ export const REMINDER = `(Rappel : appuie-toi sur la fiche. Ne critique pas une 
 // ---------------------------------------------------------------------------
 
 function round2(n: number): number { return Math.round(n * 100) / 100; }
+function median(v: number[]): number {
+  if (!v.length) return 0;
+  const a = v.slice().sort((x, y) => x - y), h = Math.floor(a.length / 2);
+  return a.length % 2 ? a[h] : (a[h - 1] + a[h]) / 2;
+}
+const ceil10 = (n: number) => Math.ceil(n / 10) * 10;
 
 const MOIS_FR = ["", "janvier", "février", "mars", "avril", "mai", "juin",
   "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
@@ -86,30 +94,38 @@ function monthlyEquivalent(amount: number, freq: string, interval: number): numb
 export async function loadFullContext(supabase: any): Promise<any> {
   const now = new Date();
   const y = now.getUTCFullYear(), m = now.getUTCMonth();
-  const monthStart = new Date(Date.UTC(y, m, 1));
-  const monthEnd = new Date(Date.UTC(y, m + 1, 0, 23, 59, 59));
-  const daysInMonth = monthEnd.getUTCDate();
-  const dayOfMonth = now.getUTCDate();
+
+  const safe = async (q: any) => {
+    try { const r = await q; return (r?.error ? null : r?.data ?? null) as any; } catch { return null; }
+  };
+
+  // Le « mois » commence le jour de la paie (cycle_start_day, 1 par défaut).
+  const prof = (await safe(supabase.from("user_profiles").select("monthly_income, priorities, projects, never_cut, comfort, notes, cycle_start_day").maybeSingle()))
+    ?? (await safe(supabase.from("user_profiles").select("monthly_income, priorities, projects, never_cut, comfort, notes").maybeSingle()));
+  const sd = clampDay(prof?.cycle_start_day ?? 1);
+  const curKey = cycleKeyOf(now, sd);
+  const cb = cycleBounds(curKey, sd);
+  const monthStart = cb.start;
+  const monthEnd = new Date(cb.end.getTime() - 1000);
+  const daysInMonth = cb.days;
+  const dayOfMonth = Math.floor((now.getTime() - monthStart.getTime()) / 86400000) + 1;
   const yearStart = new Date(Date.UTC(y, 0, 1));
   const daysInYear = (Date.UTC(y + 1, 0, 1) - yearStart.getTime()) / 86400000;
   const dayOfYear = Math.floor((now.getTime() - yearStart.getTime()) / 86400000) + 1;
-  const weekStart = new Date(Date.UTC(y, m, dayOfMonth - ((now.getUTCDay() + 6) % 7)));
-  const windowStart = new Date(Date.UTC(y, m - 11, 1)); // 12 mois glissants (inclut le 1er janvier)
-
-  const safe = async (q: any) => {
-    try { const r = await q; return (r?.data ?? null) as any; } catch { return null; }
-  };
+  const weekStart = new Date(Date.UTC(y, m, now.getUTCDate() - ((now.getUTCDay() + 6) % 7)));
+  // 12 cycles complets + le cycle en cours (et au moins depuis le 1er janvier)
+  const windowStart = new Date(Math.min(cycleBounds(shiftKey(curKey, -12), sd).start.getTime(), yearStart.getTime()));
 
   const since180 = new Date(now.getTime() - 180 * 86400000);
-  const [prof, accounts, cats, budgets, objectives, recurring, txns, regs] = await Promise.all([
-    safe(supabase.from("user_profiles").select("monthly_income, priorities, projects, never_cut, comfort, notes").maybeSingle()),
+  const [accounts, cats, budgets, objectives, recurring, txns, regs, longs] = await Promise.all([
     safe(supabase.from("accounts").select("name, account_type, balance").eq("is_active", true).order("display_order")),
     safe(supabase.from("categories").select("name, category_type, is_essential").eq("is_active", true)),
     safe(supabase.from("budgets").select("id, category_id, period_type, budget_limit, category:categories(name, is_essential)")),
     safe(supabase.from("objectives").select("id, title, type, target_amount, saved_amount, target_date, created_at, category:categories(name)").eq("is_active", true)),
     safe(supabase.from("recurring_transactions").select("title, amount, transaction_type, frequency_type, repeat_interval, next_due_date, end_date, category:categories(name)").eq("is_active", true)),
-    safe(supabase.from("transactions").select("title, amount, transaction_type, date, category:categories(name)").gte("date", windowStart.toISOString()).order("date", { ascending: false })),
+    safe(supabase.from("transactions").select("id, title, amount, transaction_type, date, notes, category:categories(name)").gte("date", windowStart.toISOString()).order("date", { ascending: false })),
     safe(supabase.from("account_regularizations").select("regularized_at, previous_balance, real_balance, difference, note, account:accounts(name)").gte("regularized_at", since180.toISOString()).order("regularized_at", { ascending: false })),
+    safe(supabase.from("long_budgets").select("id, title, total_amount, already_paid, start_date, due_date, recurring_transaction_id, category:categories(name), recurring:recurring_transactions(amount, frequency_type, repeat_interval, next_due_date, end_date, is_active)").eq("is_active", true).order("created_at")),
   ]);
 
   const tx = (txns ?? []) as any[];
@@ -117,8 +133,8 @@ export async function loadFullContext(supabase: any): Promise<any> {
   for (const c of (cats ?? []) as any[]) essentialOf[c.name] = c.is_essential !== false;
 
   // ---- Agrégats 12 mois + mois en cours ----
-  const monthKey = (d: string) => String(d).slice(0, 7);
-  const curKey = isoDay(monthStart).slice(0, 7);
+  const monthKey = (d: string) => cycleKeyOf(String(d), sd);
+  const perCatMonthTx: Record<string, Record<string, any[]>> = {}; // pour expliquer les mois exceptionnels
   let income12 = 0;
   let curIncome = 0, curExpenses = 0;
   const netByMonth: Record<string, number> = {}; // revenus − dépenses par mois
@@ -140,6 +156,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
     netByMonth[mk] = (netByMonth[mk] ?? 0) - amt;
     const cat = t.category?.name ?? "Sans catégorie";
     (perCatMonth[cat] ??= {})[mk] = (perCatMonth[cat][mk] ?? 0) + amt;
+    ((perCatMonthTx[cat] ??= {})[mk] ??= []).push(t);
     if (mk === curKey) { curExpenses += amt; curPerCat[cat] = (curPerCat[cat] ?? 0) + amt; }
     if (d >= yearStart) ytdPerCat[cat] = (ytdPerCat[cat] ?? 0) + amt;
     if (d >= weekStart) weekPerCat[cat] = (weekPerCat[cat] ?? 0) + amt;
@@ -148,7 +165,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
   // Moyennes sur les mois COMPLETS réellement couverts par l'historique (hors mois
   // en cours) : ni divisées par 12 à tort, ni diluées par un mois à peine commencé.
   const oldest = tx.length ? new Date(tx[tx.length - 1].date) : now;
-  const completeMonths = Math.min(12, (y - oldest.getUTCFullYear()) * 12 + (m - oldest.getUTCMonth()));
+  const completeMonths = Math.max(0, Math.min(12, keysBetween(cycleKeyOf(oldest, sd), curKey)));
   const monthsCovered = Math.max(1, completeMonths);
 
   const spendingHistory = Object.entries(perCatMonth).map(([name, byMonth]) => {
@@ -157,13 +174,29 @@ export async function loadFullContext(supabase: any): Promise<any> {
       .reduce((a, [, v]) => a + v, 0);
     const avg = total / monthsCovered;
     const cur = curPerCat[name] ?? 0;
+    // Derniers cycles complets (6 max) : un mois exceptionnel ne doit pas fausser l'habitude.
+    const keys = Array.from({ length: Math.min(6, completeMonths) }, (_, i) => shiftKey(curKey, -(i + 1)));
+    const vals = keys.map((k) => byMonth[k] ?? 0);
+    const med = median(vals);
+    const outliers = keys.map((k, i) => ({ key: k, amount: vals[i] }))
+      .filter((o) => o.amount >= 100 && o.amount > Math.max(med * 1.6, med + 80))
+      .map((o) => ({
+        key: o.key, label: cycleLabel(o.key, sd).name, amount: round2(o.amount),
+        causes: (perCatMonthTx[name]?.[o.key] ?? []).slice().sort((a: any, b: any) => Number(b.amount) - Number(a.amount)).slice(0, 2)
+          .map((t: any) => ({ title: t.title, amount: round2(Number(t.amount)), note: t.notes ?? null })),
+      }));
+    const normal = vals.filter((v, i) => !outliers.some((o) => o.key === keys[i]));
+    const typical = normal.length ? normal.reduce((a, v) => a + v, 0) / normal.length : avg;
     return {
+      typical: round2(typical),
+      last3: keys.slice(0, 3).map((k, i) => ({ key: k, label: cycleLabel(k, sd).name, amount: round2(vals[i]) })),
+      outliers,
       category: name,
       essential: essentialOf[name] !== false,
       monthlyAverage: round2(avg),
       thisMonth: round2(cur),
       // Dépense du mois nettement au-dessus de l'habitude (déterministe)
-      unusualThisMonth: avg > 0 && cur - avg >= 100 && cur >= avg * 1.5,
+      unusualThisMonth: typical > 0 && cur - typical >= 100 && cur >= typical * 1.5,
     };
   }).sort((a, b) => b.monthlyAverage - a.monthlyAverage);
 
@@ -251,7 +284,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
   // Une régularisation négative CE mois-ci = de l'argent réellement parti sans être saisi :
   // pas une dépense de budget, mais il manque bien sur le compte → on le retire de la marge.
   const unrecordedThisMonth = round2(((regs ?? []) as any[])
-    .filter((r) => String(r.regularized_at).slice(0, 7) === curKey && Number(r.difference) < 0)
+    .filter((r) => cycleKeyOf(String(r.regularized_at), sd) === curKey && Number(r.difference) < 0)
     .reduce((s2, r) => s2 - Number(r.difference), 0));
   const margin = round2(expectedIncome - curExpenses - dueRestOfMonth - unrecordedThisMonth);
   // Disponible réel pour un extra = marge − ce qui reste à dépenser dans les budgets mensuels
@@ -273,8 +306,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
   const paceMonths = Math.max(1, Math.min(3, completeMonths));
   let net3 = 0;
   for (let i = 1; i <= paceMonths; i++) {
-    const dt = new Date(Date.UTC(y, m - i, 1));
-    net3 += netByMonth[isoDay(dt).slice(0, 7)] ?? 0;
+    net3 += netByMonth[shiftKey(curKey, -i)] ?? 0;
   }
   if (completeMonths < 1) net3 = netByMonth[curKey] ?? 0;
   const savingsPace = round2(net3 / paceMonths);
@@ -299,6 +331,86 @@ export async function loadFullContext(supabase: any): Promise<any> {
       spentThisMonth: round2(spent), onTrack: spent <= target };
   });
 
+  // ---- Révision des budgets : 3 derniers cycles complets ----
+  // Un seul mois hors norme ne change pas la logique : il faut 3 mois de suite.
+  const budgetReview = completeMonths < 3 ? [] : budgetList.filter((b) => b.period === "MONTHLY").flatMap((b) => {
+    const h = spendingHistory.find((x) => x.category === b.category);
+    const last3 = h?.last3 ?? [1, 2, 3].map((i) => ({ key: shiftKey(curKey, -i), label: cycleLabel(shiftKey(curKey, -i), sd).name, amount: 0 }));
+    const amounts = last3.map((x: any) => x.amount);
+    const floor = fixedMonthlyByCat[b.category] ?? 0;
+    if (amounts.every((v: number) => v > b.limit * 1.05)) {
+      return [{ category: b.category, limit: b.limit, last3, action: "AUGMENTER", suggested: ceil10(Math.max(median(amounts), floor)),
+        reason: "dépassé 3 mois de suite : le budget est irréaliste" }];
+    }
+    if (amounts.every((v: number) => v < b.limit * 0.7)) {
+      const sug = ceil10(Math.max(Math.max(...amounts) * 1.1, floor));
+      if (sug < b.limit) return [{ category: b.category, limit: b.limit, last3, action: "BAISSER", suggested: sug, reason: "largement sous le budget 3 mois de suite : de la marge à récupérer" }];
+    }
+    const spikes = (h?.outliers ?? []).filter((o: any) => last3.some((x: any) => x.key === o.key));
+    if (spikes.length === 1 && amounts.filter((v: number) => v > b.limit * 1.05).length === 1) {
+      return [{ category: b.category, limit: b.limit, last3, action: "GARDER", suggested: b.limit,
+        reason: `dépassement ponctuel en ${spikes[0].label} (incident isolé) : ne pas changer le budget` }];
+    }
+    return [];
+  });
+
+  // ---- Budgets long terme (crédit, paiement en plusieurs fois, enveloppe projet) ----
+  const longList = await (async () => {
+    const L = (longs ?? []) as any[];
+    if (!L.length) return [];
+    const ids = L.map((l) => l.id);
+    const recIds = L.map((l) => l.recurring_transaction_id).filter(Boolean);
+    const [linked, gen] = await Promise.all([
+      safe(supabase.from("transactions").select("id, amount, long_budget_id, recurring_transaction_id").in("long_budget_id", ids)),
+      recIds.length ? safe(supabase.from("transactions").select("id, amount, long_budget_id, recurring_transaction_id").in("recurring_transaction_id", recIds)) : Promise.resolve([]),
+    ]);
+    const seen = new Set<number>();
+    const paidBy: Record<number, number> = {};
+    for (const t of [...(linked ?? []), ...(gen ?? [])] as any[]) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      const lb = t.long_budget_id ?? L.find((l) => l.recurring_transaction_id && l.recurring_transaction_id === t.recurring_transaction_id)?.id;
+      if (lb) paidBy[lb] = (paidBy[lb] ?? 0) + Number(t.amount);
+    }
+    const today = isoDay(now);
+    return L.map((l) => {
+      const total = Number(l.total_amount) || 0;
+      const paid = round2((Number(l.already_paid) || 0) + (paidBy[l.id] ?? 0));
+      const remaining = round2(Math.max(0, total - paid));
+      const r = l.recurring && l.recurring.is_active !== false ? l.recurring : null;
+      const due = l.due_date ?? r?.end_date ?? null;
+      let monthsLeft: number | null = null;
+      if (due) {
+        const d = new Date(due + "T00:00:00Z");
+        monthsLeft = Math.max(0, (d.getUTCFullYear() - y) * 12 + (d.getUTCMonth() - m));
+      }
+      // Avance attendue (linéaire entre le début et l'échéance) pour juger du rythme.
+      let expected: number | null = null;
+      if (due && l.start_date) {
+        const a = Date.parse(l.start_date + "T00:00:00Z"), z = Date.parse(due + "T00:00:00Z");
+        if (z > a) expected = round2(total * Math.min(1, Math.max(0, (now.getTime() - a) / (z - a))));
+      }
+      let status = "EN_COURS";
+      if (remaining <= 0.5) status = "TERMINÉ";
+      else if (due && due < today) status = "ÉCHÉANCE_DÉPASSÉE";
+      else if (!r && expected != null && paid < expected * 0.8 - 20) status = "EN_RETARD";
+      return {
+        id: l.id, title: l.title, category: l.category?.name ?? null,
+        total: round2(total), paid, remaining, pct: total ? Math.round((paid / total) * 100) : 0,
+        startDate: l.start_date, dueDate: due, monthsLeft,
+        installment: r ? {
+          amount: round2(Number(r.amount) || 0), frequency: r.frequency_type,
+          monthly: monthlyEquivalent(Number(r.amount) || 0, r.frequency_type, r.repeat_interval),
+          nextDue: r.next_due_date, left: Number(r.amount) > 0 ? Math.ceil(remaining / Number(r.amount)) : null,
+        } : null,
+        // Enveloppe sans échéancier : combien mettre par mois pour finir à temps.
+        neededPerMonth: !r && due && remaining > 0 ? round2(remaining / Math.max(1, monthsLeft ?? 1)) : null,
+        expectedPaid: expected,
+        status,
+      };
+    });
+  })();
+
   // ---- Dernières opérations (30 jours, 30 max) ----
   const since30 = new Date(now.getTime() - 30 * 86400000);
   const recentTransactions = tx
@@ -310,11 +422,16 @@ export async function loadFullContext(supabase: any): Promise<any> {
       amount: round2(Number(t.amount) || 0),
       type: t.transaction_type,
       category: t.category?.name ?? null,
+      note: t.notes ?? null,
     }));
 
+  const label = cycleLabel(curKey, sd);
   return {
     today: isoDay(now),
-    month: `${MOIS_FR[m + 1]} ${y}`,
+    month: label.name,
+    period: label.period,          // « 25 nov. → 24 déc. » si le mois ne commence pas le 1er
+    cycleKey: curKey,
+    cycleStartDay: sd,
     dayOfMonth,
     daysInMonth,
     profile,
@@ -338,6 +455,8 @@ export async function loadFullContext(supabase: any): Promise<any> {
       averageMonthlyExpenses: round2(spendingHistory.reduce((s, c) => s + c.monthlyAverage, 0)),
     },
     budgets: budgetList,
+    budgetReview,
+    longBudgets: longList,
     objectives: objectiveList,
     fixedCharges: { monthlyTotal: fixedChargesMonthly, items: recurringList },
     spendingByCategory: spendingHistory,
@@ -359,6 +478,7 @@ export async function loadFullContext(supabase: any): Promise<any> {
 // ---------------------------------------------------------------------------
 
 const eur = (n: number) => `${Math.round(n).toLocaleString("fr-FR")} €`;
+const FREQ_FR: Record<string, string> = { MONTHLY: "par mois", WEEKLY: "par semaine", YEARLY: "par an", QUARTERLY: "par trimestre", BI_WEEKLY: "toutes les 2 semaines", DAILY: "par jour" };
 const PERIODE: Record<string, string> = { MONTHLY: "mois", YEARLY: "an", WEEKLY: "semaine", CUSTOM: "période" };
 
 /** Les problèmes réels, calculés de façon déterministe (le modèle n'a pas à les chercher). */
@@ -380,6 +500,10 @@ export function alertsOf(c: any): string[] {
     if (o.type === "SAVINGS") out.push(`Objectif « ${o.title} » en retard : il faut épargner ${eur(o.monthlyNeeded)}/mois, rythme actuel ${eur(o.currentPace)}/mois.`);
     else out.push(`Plafond « ${o.title} » dépassé : ${eur(o.spentThisMonth)} dépensés pour ${eur(o.targetAmount)} max.`);
   }
+  for (const l of c.longBudgets ?? []) {
+    if (l.status === "ÉCHÉANCE_DÉPASSÉE") out.push(`Budget long terme « ${l.title} » : échéance du ${l.dueDate} dépassée, il reste ${eur(l.remaining)} à payer.`);
+    else if (l.status === "EN_RETARD") out.push(`Budget long terme « ${l.title} » en retard : ${eur(l.paid)} payés sur ${eur(l.total)}, il faudrait ~${eur(l.neededPerMonth ?? 0)}/mois pour finir d'ici le ${l.dueDate}.`);
+  }
   for (const h of c.spendingByCategory) {
     if (h.unusualThisMonth && !h.essential) out.push(`Dépense inhabituelle en ${h.category} : ${eur(h.thisMonth)} ce mois, ~${eur(h.monthlyAverage)} d'habitude.`);
   }
@@ -395,6 +519,9 @@ export function buildBriefing(c: any, withRecent = false): string {
   const L: string[] = [];
   const alerts = alertsOf(c);
   L.push(`# Fiche budget — ${c.today} (jour ${c.dayOfMonth}/${c.daysInMonth} de ${c.month})`);
+  if (c.cycleStartDay && c.cycleStartDay !== 1) {
+    L.push(`Son « mois » budgétaire commence le ${c.cycleStartDay} (jour de sa paie) : ${c.period}. Tous les chiffres « du mois » suivent ce découpage.`);
+  }
 
   L.push("", "## À signaler");
   if (alerts.length) alerts.forEach((a) => L.push(`- ${a}`));
@@ -461,8 +588,28 @@ export function buildBriefing(c: any, withRecent = false): string {
 
   const habits = c.spendingByCategory.filter((h: any) => h.monthlyAverage >= 5).slice(0, 10);
   if (habits.length) {
-    L.push("", `## Habitudes de dépense (moyenne sur ${c.history.monthsCovered} mois)`);
-    habits.forEach((h: any) => L.push(`- ${h.category}${h.essential ? " (essentiel)" : ""} : ~${eur(h.monthlyAverage)}/mois, ${eur(h.thisMonth)} ce mois`));
+    L.push("", `## Habitudes de dépense (sur ${c.history.monthsCovered} mois, HORS mois exceptionnels)`);
+    habits.forEach((h: any) => L.push(`- ${h.category}${h.essential ? " (essentiel)" : ""} : ~${eur(h.typical ?? h.monthlyAverage)}/mois d'habitude, ${eur(h.thisMonth)} ce mois` +
+      (h.last3?.length ? ` (3 derniers mois : ${h.last3.map((x: any) => eur(x.amount)).join(", ")})` : "")));
+  }
+
+  const spikes = c.spendingByCategory.flatMap((h: any) => (h.outliers ?? []).map((o: any) => ({ ...o, category: h.category, typical: h.typical })));
+  if (spikes.length) {
+    L.push("", "## Mois exceptionnels repérés (incidents ponctuels : n'en tire PAS de règle, ne change pas un budget pour ça)");
+    spikes.slice(0, 6).forEach((o: any) => L.push(`- ${o.category} en ${o.label} : ${eur(o.amount)} au lieu de ~${eur(o.typical)}` +
+      (o.causes.length ? ` — à cause de ${o.causes.map((x: any) => `${x.title} ${eur(x.amount)}${x.note ? ` (« ${x.note} »)` : ""}`).join(", ")}` : "")));
+  }
+
+  if (c.budgetReview?.length) {
+    L.push("", "## Révision des budgets (calculée sur les 3 derniers mois complets)");
+    c.budgetReview.forEach((r: any) => L.push(`- ${r.category} (budget ${eur(r.limit)}) : ${r.last3.map((x: any) => `${x.label.split(" ")[0]} ${eur(x.amount)}`).join(", ")} → ${r.action}${r.action !== "GARDER" ? ` à ${eur(r.suggested)}` : ""} : ${r.reason}`));
+  }
+
+  if (c.longBudgets?.length) {
+    L.push("", "## Budgets long terme (crédits, paiements en plusieurs fois, projets)");
+    c.longBudgets.forEach((l: any) => L.push(`- ${l.title} (id ${l.id}) : ${eur(l.paid)} payés sur ${eur(l.total)}, reste ${eur(l.remaining)}` +
+      (l.installment ? `, ${eur(l.installment.amount)} ${FREQ_FR[l.installment.frequency] ?? ""} (prochaine le ${l.installment.nextDue}, ~${l.installment.left} échéance${l.installment.left > 1 ? "s" : ""})` : "") +
+      (l.dueDate ? `, échéance ${l.dueDate}` : "") + (l.neededPerMonth ? `, il faut ~${eur(l.neededPerMonth)}/mois` : "") + ` [${l.status}]`));
   }
 
   const regs = c.regularizations ?? [];
@@ -479,7 +626,7 @@ export function buildBriefing(c: any, withRecent = false): string {
   if (withRecent && c.recentTransactions.length) {
     L.push("", "## Dernières opérations");
     c.recentTransactions.slice(0, 15).forEach((t: any) =>
-      L.push(`- ${t.date} ${t.title} : ${t.type === "INCOME" ? "+" : "-"}${eur(t.amount)}${t.category ? ` (${t.category})` : ""}`));
+      L.push(`- ${t.date} ${t.title} : ${t.type === "INCOME" ? "+" : "-"}${eur(t.amount)}${t.category ? ` (${t.category})` : ""}${t.note ? ` — note : « ${t.note} »` : ""}`));
   }
   return L.join("\n");
 }
@@ -501,7 +648,7 @@ export interface ChatTurn { role: string; text: string }
  * on passe au suivant. La conversation complète est renvoyée à chaque appel : changer
  * de modèle en cours de discussion ne fait donc PAS perdre le fil.
  */
-const MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"];
+export const MODELS = ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.1-flash-lite", "gemini-2.5-flash"];
 
 /**
  * Appelle Gemini avec une instruction système et une conversation multi-tours.
@@ -539,7 +686,13 @@ export async function askGemini(
   let lastErr = "";
   for (const model of MODELS) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-    const resp = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: reqBody });
+    let resp: Response;
+    try {
+      resp = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: reqBody, signal: AbortSignal.timeout(25_000) });
+    } catch {
+      lastErr = `délai dépassé (${model})`;
+      continue; // trop lent : modèle suivant
+    }
     if (resp.ok) {
       const data = await resp.json();
       const text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
