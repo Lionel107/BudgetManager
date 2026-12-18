@@ -5,7 +5,7 @@ import { $, $$, esc, eur, catEmoji, dayLabel, parseAmount, openSheet, closeSheet
 import { currentKey } from "../cycle.js";
 import { openAdd, dataChanged } from "./add.js";
 import { bankCard, openBankCard } from "./bank.js";
-import { openRecap, previousYm, recapSeen } from "./recap.js";
+import { openRecap, previousYm, recapSeen, daysIntoCycle, cycleName } from "./recap.js";
 
 const SHOW_KEY = "bm_show_balances";
 let showBalances = localStorage.getItem(SHOW_KEY) === "1";
@@ -188,11 +188,11 @@ function openTransfer(fromId = state.accounts[0]?.id) {
   });
 }
 
-/** Du 1er au 10 du mois : la carte « Ton récap de <mois dernier> est prêt ». */
+/** Les 10 premiers jours du mois budgétaire (à partir du jour de paie) : « Ton récap de <mois dernier> est prêt ». */
 function recapCard() {
-  if (new Date().getDate() > 10) return "";
+  if (daysIntoCycle() > 9) return "";
   const ym = previousYm();
-  const name = new Date(`${ym}-15T12:00:00`).toLocaleDateString("fr-FR", { month: "long" });
+  const name = cycleName(ym).split(" ")[0];
   const seen = recapSeen(ym);
   return `
     <button class="recap-card ${seen ? "seen" : ""}" data-recap>

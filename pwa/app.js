@@ -133,7 +133,7 @@ document.addEventListener("click", (e) => {
 async function renderPush(box) {
   let st;
   try { st = await pushStatus(); } catch { st = "unsupported"; }
-  const what = `<ul class="push-list"><li>🌙 Le soir, si tu n'as rien noté de la journée</li><li>⚠️ Quand un budget approche de sa limite</li><li>🎁 Le 1er du mois, ton récap</li></ul>`;
+  const what = `<ul class="push-list"><li>🌙 Le soir, si tu n'as rien noté de la journée</li><li>⚠️ Quand un budget approche de sa limite</li><li>🎁 Le jour de ta paie, le récap de ton mois</li></ul>`;
   if (st === "unsupported") { box.innerHTML = `<p class="hint">Ce navigateur ne gère pas les notifications.</p>`; return; }
   if (st === "ios-install") {
     box.innerHTML = `${what}<p class="hint">Sur iPhone, ajoute d'abord l'app à l'écran d'accueil : touche <strong>Partager</strong> ⬆️ puis <strong>« Sur l'écran d'accueil »</strong>. Ouvre-la depuis l'icône et reviens ici.</p>`;

@@ -2,18 +2,23 @@
 // pour avancer, à gauche pour revenir. Chiffres calculés par le serveur
 // (copilot, mode "recap") ; la phrase de fin est écrite par l'IA si la clé est là.
 import { loadRecap } from "../api.js";
+import { currentKey, shiftKey, cycleBounds, cycleName } from "../cycle.js";
 import { $, $$, esc, eur, catEmoji, toast } from "../ui.js";
 
 const seenKey = (ym) => `bm_recap_seen_${ym}`;
 export const recapSeen = (ym) => { try { return !!localStorage.getItem(seenKey(ym)); } catch { return true; } };
 
 /** Mois précédent (« 2026-11 » en décembre). */
-export function previousYm() {
+/** Dernier mois budgétaire TERMINÉ (il finit la veille du jour de paie). */
+export const previousYm = () => shiftKey(currentKey(), -1);
+
+/** Nombre de jours depuis le début du mois budgétaire en cours (0 = jour de paie). */
+export function daysIntoCycle() {
   const d = new Date();
-  d.setDate(1);
-  d.setMonth(d.getMonth() - 1);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  const today = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.floor((today - cycleBounds(currentKey()).start.getTime()) / 86400000);
 }
+export { cycleName };
 
 const SLIDE_MS = 6000;
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
